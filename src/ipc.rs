@@ -18,6 +18,8 @@ pub enum Request {
         text: String,
         #[serde(default)]
         role: Option<String>,
+        #[serde(default)]
+        chat_id: Option<i64>,
     },
     Ask {
         text: String,
@@ -169,7 +171,11 @@ fn handle_client(stream: UnixStream, app: &App, state: &Shared) -> Result<(), St
             ask_id: None,
             answer: None,
         },
-        Request::Notify { text, role } => match app.notify(role.as_deref(), &text) {
+        Request::Notify {
+            text,
+            role,
+            chat_id,
+        } => match app.notify(chat_id, role.as_deref(), &text) {
             Ok(message_id) => Response::ok_notify(message_id),
             Err(err) => Response::err(err),
         },
@@ -235,12 +241,13 @@ mod tests {
         let request = Request::Notify {
             text: "hello".into(),
             role: Some("agent".into()),
+            chat_id: None,
         };
         let json = serde_json::to_string(&request).unwrap();
         assert!(json.contains(r#""cmd":"notify""#));
         let parsed: Request = serde_json::from_str(&json).unwrap();
         match parsed {
-            Request::Notify { text, role } => {
+            Request::Notify { text, role, .. } => {
                 assert_eq!(text, "hello");
                 assert_eq!(role.as_deref(), Some("agent"));
             }

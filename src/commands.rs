@@ -91,6 +91,7 @@ mod tests {
             context: Value::Null,
             features: Features::default(),
             default_command: None,
+            callback_command: None,
             commands,
         };
         assert_eq!(

@@ -35,7 +35,26 @@ pub enum Request {
         #[serde(default)]
         guest_query_id: Option<String>,
     },
+    /// Send (or edit) a plain message with optional callback buttons. Does not
+    /// block; button presses are routed to the instance `callbackCommand`.
+    Post {
+        text: String,
+        #[serde(default)]
+        chat_id: Option<i64>,
+        #[serde(default)]
+        buttons: Vec<Button>,
+        /// Edit this message instead of sending a new one.
+        #[serde(default)]
+        edit_message_id: Option<i32>,
+    },
     Ping,
+}
+
+/// Inline button whose `data` is delivered to `callbackCommand` (max 64 bytes).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Button {
+    pub label: String,
+    pub data: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -154,6 +173,15 @@ fn handle_client(stream: UnixStream, app: &App, state: &Shared) -> Result<(), St
             Ok(message_id) => Response::ok_notify(message_id),
             Err(err) => Response::err(err),
         },
+        Request::Post {
+            text,
+            chat_id,
+            buttons,
+            edit_message_id,
+        } => match app.send_raw(chat_id, &text, &buttons, edit_message_id) {
+            Ok(message_id) => Response::ok_notify(message_id),
+            Err(err) => Response::err(err),
+        },
         Request::Ask {
             text,
             role,
@@ -215,6 +243,41 @@ mod tests {
             Request::Notify { text, role } => {
                 assert_eq!(text, "hello");
                 assert_eq!(role.as_deref(), Some("agent"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn request_post_round_trip_defaults() {
+        let parsed: Request = serde_json::from_str(r#"{"cmd":"post","text":"hi"}"#).unwrap();
+        assert!(matches!(
+            parsed,
+            Request::Post {
+                edit_message_id: None,
+                ..
+            }
+        ));
+        let request = Request::Post {
+            text: "hi".into(),
+            chat_id: Some(1),
+            buttons: vec![Button {
+                label: "Undo".into(),
+                data: "u:abc".into(),
+            }],
+            edit_message_id: Some(7),
+        };
+        let json = serde_json::to_string(&request).unwrap();
+        assert!(json.contains(r#""cmd":"post""#));
+        let parsed: Request = serde_json::from_str(&json).unwrap();
+        match parsed {
+            Request::Post {
+                buttons,
+                edit_message_id,
+                ..
+            } => {
+                assert_eq!(buttons[0].data, "u:abc");
+                assert_eq!(edit_message_id, Some(7));
             }
             other => panic!("unexpected {other:?}"),
         }

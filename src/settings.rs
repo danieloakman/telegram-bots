@@ -31,6 +31,10 @@ pub struct Settings {
     /// Runs for free-form messages (no slash command). Same runner shape as commands.
     #[serde(default)]
     pub default_command: Option<RunnableCommand>,
+    /// Runs when an inline button with non-ask callback data is pressed
+    /// (data in `TELEGRAM_BOTS_CALLBACK_DATA`).
+    #[serde(default)]
+    pub callback_command: Option<RunnableCommand>,
     #[serde(default)]
     pub commands: BTreeMap<String, CommandSettings>,
 }
@@ -97,6 +101,11 @@ impl Settings {
         if let Some(default) = &settings.default_command {
             if default.command.trim().is_empty() {
                 return Err("defaultCommand.command must be non-empty".into());
+            }
+        }
+        if let Some(callback) = &settings.callback_command {
+            if callback.command.trim().is_empty() {
+                return Err("callbackCommand.command must be non-empty".into());
             }
         }
         for (name, command) in &settings.commands {
@@ -166,6 +175,25 @@ mod tests {
     }
 
     #[test]
+    fn load_parses_callback_command() {
+        let path = temp_settings(
+            r#"{"instance":"fam","chatIds":[1],"callbackCommand":{"command":"/bin/echo"}}"#,
+        );
+        let settings = Settings::load(&path).unwrap();
+        let _ = fs::remove_file(&path);
+        assert_eq!(settings.callback_command.unwrap().command, "/bin/echo");
+    }
+
+    #[test]
+    fn load_rejects_empty_callback_command() {
+        let path =
+            temp_settings(r#"{"instance":"fam","chatIds":[1],"callbackCommand":{"command":""}}"#);
+        let err = Settings::load(&path).unwrap_err();
+        let _ = fs::remove_file(&path);
+        assert!(err.contains("callbackCommand"));
+    }
+
+    #[test]
     fn load_rejects_empty_chat_ids() {
         let path = temp_settings(r#"{"instance":"agent","chatIds":[]}"#);
         let err = Settings::load(&path).unwrap_err();
@@ -195,6 +223,7 @@ mod tests {
             context: Value::Null,
             features: Features::default(),
             default_command: None,
+            callback_command: None,
             commands: BTreeMap::new(),
         };
         assert!(settings.allows_user(Some(42)));
@@ -214,6 +243,7 @@ mod tests {
             context: Value::Null,
             features: Features::default(),
             default_command: None,
+            callback_command: None,
             commands: BTreeMap::new(),
         };
         assert!(settings.allows_user(Some(7)));

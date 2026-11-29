@@ -41,6 +41,9 @@ enum Command {
         /// Role tag shown as [role] in the message.
         #[arg(long, default_value = "agent")]
         role: String,
+        /// Destination chat (default: TELEGRAM_BOTS_CHAT_ID, else settings chatIds[0]).
+        #[arg(long, env = "TELEGRAM_BOTS_CHAT_ID")]
+        chat_id: Option<i64>,
         /// Message body. If omitted, read stdin.
         text: Option<String>,
     },
@@ -50,8 +53,8 @@ enum Command {
         role: String,
         #[arg(long, default_value_t = 600)]
         timeout: u64,
-        /// Override destination chat (default: settings chatIds[0]).
-        #[arg(long)]
+        /// Destination chat (default: TELEGRAM_BOTS_CHAT_ID, else settings chatIds[0]).
+        #[arg(long, env = "TELEGRAM_BOTS_CHAT_ID")]
         chat_id: Option<i64>,
         /// Inline-keyboard choice as `id=Label` (repeatable). Answer is the id.
         #[arg(long = "choice", value_name = "ID=LABEL", value_parser = parse_choice)]
@@ -64,8 +67,8 @@ enum Command {
     /// Send or edit a message with callback buttons; prints the message id.
     /// Button presses run the instance `callbackCommand`.
     Post {
-        /// Override destination chat (default: settings chatIds[0]).
-        #[arg(long)]
+        /// Destination chat (default: TELEGRAM_BOTS_CHAT_ID, else settings chatIds[0]).
+        #[arg(long, env = "TELEGRAM_BOTS_CHAT_ID")]
         chat_id: Option<i64>,
         /// Edit this message id instead of sending a new message.
         #[arg(long)]
@@ -127,13 +130,18 @@ fn run() -> Result<(), String> {
     let instance = cli.instance.clone();
     match cli.command.unwrap_or(Command::Daemon) {
         Command::Daemon => run_daemon(instance),
-        Command::Notify { role, text } => {
+        Command::Notify {
+            role,
+            chat_id,
+            text,
+        } => {
             let text = message_text(text)?;
             client_call(
                 instance.as_deref(),
                 Request::Notify {
                     text,
                     role: Some(role),
+                    chat_id,
                 },
             )
         }

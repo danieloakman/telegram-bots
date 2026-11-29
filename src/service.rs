@@ -423,9 +423,17 @@ impl App {
         lines.join("\n")
     }
 
-    pub fn notify(&self, role: Option<&str>, text: &str) -> Result<i32, String> {
+    pub fn notify(
+        &self,
+        chat_id: Option<i64>,
+        role: Option<&str>,
+        text: &str,
+    ) -> Result<i32, String> {
         let body = format_message(role, text, None, false);
-        let chat_id = self.primary_chat()?;
+        let chat_id = match chat_id {
+            Some(id) => id,
+            None => self.primary_chat()?,
+        };
         self.telegram.send(chat_id, &body, None)
     }
 

@@ -33,6 +33,10 @@ struct CommandCtx<'a> {
     chat_id: i64,
     user_id: Option<i64>,
     guest_query_id: Option<&'a str>,
+    /// Original message text (newlines preserved; argv is whitespace-split).
+    raw_text: &'a str,
+    /// Text of the message this one replies to (reply chains).
+    reply_to_text: Option<&'a str>,
 }
 
 impl App {
@@ -107,11 +111,18 @@ impl App {
             return Ok(());
         }
         let Some(text) = message.text.as_deref().map(str::trim) else {
+            log::info!("ignored non-text message chat_id={chat_id}");
             return Ok(());
         };
         if text.is_empty() {
             return Ok(());
         }
+        let reply_to_text = reply_text(&message);
+        log::info!(
+            "message chat_id={chat_id} user_id={user_id:?} guest={} reply_to={:?}",
+            guest_query_id.is_some(),
+            message.reply_to_message.as_ref().map(|m| m.message_id),
+        );
 
         // Prefer reply-to an ask message (free-text asks only).
         if let Some(reply) = message.reply_to_message.as_ref() {
@@ -158,7 +169,10 @@ impl App {
                 let _ = self.telegram.send(chat_id, "No open ask to answer.", None);
                 return Ok(());
             };
-            let target = state.pending_ask(&ask_id).as_ref().and_then(ask_edit_target);
+            let target = state
+                .pending_ask(&ask_id)
+                .as_ref()
+                .and_then(ask_edit_target);
             if state.complete_ask(&ask_id, Ok(answer.to_string())) {
                 if let Some(target) = target {
                     let _ = self.telegram.edit(
@@ -190,6 +204,8 @@ impl App {
                         chat_id,
                         user_id: uid,
                         guest_query_id: guest,
+                        raw_text: text,
+                        reply_to_text: reply_to_text.as_deref(),
                     },
                     state,
                 );
@@ -214,6 +230,8 @@ impl App {
                     chat_id,
                     user_id: uid,
                     guest_query_id: guest,
+                    raw_text: text,
+                    reply_to_text: reply_to_text.as_deref(),
                 },
                 state,
             );
@@ -288,6 +306,10 @@ impl App {
         }
         if let Some(gq) = ctx.guest_query_id {
             cmd.env("TELEGRAM_BOTS_GUEST_QUERY_ID", gq);
+        }
+        cmd.env("TELEGRAM_BOTS_TEXT", ctx.raw_text);
+        if let Some(reply) = ctx.reply_to_text {
+            cmd.env("TELEGRAM_BOTS_REPLY_TO_TEXT", reply);
         }
         let context = serde_json::to_string(&self.settings.context).unwrap_or_else(|_| "{}".into());
         cmd.env("TELEGRAM_BOTS_CONTEXT", context);
@@ -419,6 +441,13 @@ impl App {
     }
 }
 
+/// Text of the replied-to message (text or caption), if any.
+fn reply_text(message: &Message) -> Option<String> {
+    let reply = message.reply_to_message.as_ref()?;
+    let text = reply.text.as_deref().or(reply.caption.as_deref())?.trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
 /// Map command process result to an optional Telegram follow-up.
 /// Exit 0 + empty stdout ⇒ `None` (daemon stays silent).
 pub fn command_follow_up(label: &str, result: Result<ProcOutput, String>) -> Option<String> {
@@ -431,7 +460,10 @@ pub fn command_follow_up(label: &str, result: Result<ProcOutput, String>) -> Opt
                 Some(text.to_string())
             }
         }
-        Err(err) => Some(format!("❌ {label} failed: {}", sanitize_command_error(&err))),
+        Err(err) => Some(format!(
+            "❌ {label} failed: {}",
+            sanitize_command_error(&err)
+        )),
     }
 }
 
@@ -562,6 +594,26 @@ mod tests {
     #[test]
     fn format_message_default_role() {
         assert_eq!(format_message(None, "hi", None, false), "[agent]\nhi");
+    }
+
+    fn message_json(extra: &str) -> Message {
+        let json = format!(
+            r#"{{"message_id":2,"date":0,"chat":{{"id":1,"type":"group"}},"text":"Both"{extra}}}"#
+        );
+        serde_json::from_str(&json).expect("message json")
+    }
+
+    #[test]
+    fn reply_text_none_without_reply() {
+        assert_eq!(reply_text(&message_json("")), None);
+    }
+
+    #[test]
+    fn reply_text_returns_replied_to_text() {
+        let msg = message_json(
+            r#","reply_to_message":{"message_id":1,"date":0,"chat":{"id":1,"type":"group"},"text":"Log both, or just one?"}"#,
+        );
+        assert_eq!(reply_text(&msg).as_deref(), Some("Log both, or just one?"));
     }
 
     #[test]

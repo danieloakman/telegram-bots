@@ -127,7 +127,7 @@ Command exit / stdout:
 
 Env always set: `TELEGRAM_BOTS_INSTANCE`, `TELEGRAM_BOTS_COMMAND` (`expense`
 or `default`), `TELEGRAM_BOTS_CHAT_ID`, `TELEGRAM_BOTS_USER_ID` (if known),
-`TELEGRAM_BOTS_TIMEZONE`, `TELEGRAM_BOTS_CONTEXT` (JSON). Guest runs also get
+`TELEGRAM_BOTS_TIMEZONE`, `TELEGRAM_BOTS_CONTEXT` (JSON). Also `TELEGRAM_BOTS_TEXT` (raw message, newlines kept) and, for replies, `TELEGRAM_BOTS_REPLY_TO_TEXT` (text of the replied-to message). Guest runs also get
 `TELEGRAM_BOTS_GUEST_QUERY_ID`.
 
 Set `guestMode = true` to poll `GuestMessage` and route guest text like private

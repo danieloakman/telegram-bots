@@ -101,6 +101,16 @@ let
         '';
       };
 
+      callbackCommand = lib.mkOption {
+        type = lib.types.nullOr (lib.types.submodule runnableModule);
+        default = null;
+        description = ''
+          Optional runner for inline buttons posted with `telegram-bots post
+          --button Label=data`. Receives TELEGRAM_BOTS_CALLBACK_DATA and
+          TELEGRAM_BOTS_CALLBACK_MESSAGE_ID (plus the usual chat/user env).
+        '';
+      };
+
       commands = lib.mkOption {
         type = lib.types.attrsOf (lib.types.submodule commandModule);
         default = { };
@@ -194,6 +204,8 @@ let
     features.builtinHelp = inst.features.builtinHelp;
     defaultCommand =
       if inst.defaultCommand != null then runnableSettings inst.defaultCommand else null;
+    callbackCommand =
+      if inst.callbackCommand != null then runnableSettings inst.callbackCommand else null;
     commands = lib.mapAttrs (_: cmd: {
       inherit (cmd) description aliases;
     } // runnableSettings cmd) inst.commands;

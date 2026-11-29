@@ -12,7 +12,7 @@ use frankenstein::types::{AllowedUpdate, InlineKeyboardButton, InlineKeyboardMar
 use frankenstein::updates::Update;
 use frankenstein::TelegramApi;
 
-use crate::ipc::AskChoice;
+use crate::ipc::{AskChoice, Button};
 
 const TEXT_LIMIT: usize = 3500;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(70);
@@ -164,6 +164,22 @@ pub fn choice_keyboard(ask_id: &str, choices: &[AskChoice]) -> InlineKeyboardMar
         .build()
 }
 
+/// One row of buttons carrying raw callback data (routed to `callbackCommand`).
+pub fn data_keyboard(buttons: &[Button]) -> InlineKeyboardMarkup {
+    let row = buttons
+        .iter()
+        .map(|button| {
+            InlineKeyboardButton::builder()
+                .text(button.label.clone())
+                .callback_data(button.data.clone())
+                .build()
+        })
+        .collect();
+    InlineKeyboardMarkup::builder()
+        .inline_keyboard(vec![row])
+        .build()
+}
+
 pub fn callback_data(ask_id: &str, choice_id: &str) -> String {
     format!("a:{ask_id}:{choice_id}")
 }
@@ -212,6 +228,19 @@ mod tests {
         );
         assert!(parse_choice_callback("nope").is_none());
         assert!(parse_choice_callback("a:only").is_none());
+    }
+
+    #[test]
+    fn data_keyboard_carries_raw_data() {
+        let markup = data_keyboard(&[Button {
+            label: "Undo".into(),
+            data: "u:abc".into(),
+        }]);
+        assert_eq!(
+            markup.inline_keyboard[0][0].callback_data.as_deref(),
+            Some("u:abc")
+        );
+        assert_eq!(markup.inline_keyboard[0][0].text, "Undo");
     }
 
     #[test]

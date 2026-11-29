@@ -24,6 +24,10 @@ telegram-bots --instance agent ask \
   --choice confirm=Confirm --choice cancel=Cancel \
   "Ship the release?"
 
+# Send/edit a message with callback buttons (prints message id)
+telegram-bots --instance agent post --button "Undo=u:abc123" "Logged."
+telegram-bots --instance agent post --edit-message-id 42 "Done." # clears buttons
+
 # Override destination chat (default: settings chatIds[0])
 telegram-bots --instance agent ask --chat-id 123456789 "Ping?"
 
@@ -83,6 +87,17 @@ auto-ack guest mentions with a “Working…” placeholder.
 
 Secrets stay in the consumer flake. Overlay: `overlays.default` exposes
 `pkgs.telegram-bots`.
+
+### Callback buttons
+
+`post --button Label=data` sends (or, with `--edit-message-id`, edits) a plain
+message with inline buttons and returns immediately. Pressing a button whose
+data is not an ask choice (`a:` prefix is reserved, max 64 bytes) runs the
+instance `callbackCommand` with `TELEGRAM_BOTS_CALLBACK_DATA`,
+`TELEGRAM_BOTS_CALLBACK_MESSAGE_ID`, `TELEGRAM_BOTS_CHAT_ID` and
+`TELEGRAM_BOTS_USER_ID`. The script owns all state and edits the message via
+`post --edit-message-id`. Allowed-user checks apply. Buttons stay valid across
+daemon restarts because no daemon state is involved.
 
 ### Slash commands + defaultCommand
 

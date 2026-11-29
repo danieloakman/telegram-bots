@@ -12,7 +12,7 @@ use std::thread;
 
 use clap::{Parser, Subcommand};
 
-use crate::ipc::{AskChoice, Request, Response};
+use crate::ipc::{AskChoice, Button, Request, Response};
 use crate::service::App;
 use crate::settings::Settings;
 use crate::state::Shared;
@@ -61,8 +61,39 @@ enum Command {
         guest_query_id: Option<String>,
         text: Option<String>,
     },
+    /// Send or edit a message with callback buttons; prints the message id.
+    /// Button presses run the instance `callbackCommand`.
+    Post {
+        /// Override destination chat (default: settings chatIds[0]).
+        #[arg(long)]
+        chat_id: Option<i64>,
+        /// Edit this message id instead of sending a new message.
+        #[arg(long)]
+        edit_message_id: Option<i32>,
+        /// Button as `Label=callback-data` (repeatable, data max 64 bytes).
+        #[arg(long = "button", value_name = "LABEL=DATA", value_parser = parse_button)]
+        buttons: Vec<Button>,
+        text: Option<String>,
+    },
     /// Check the daemon control socket.
     Ping,
+}
+
+fn parse_button(raw: &str) -> Result<Button, String> {
+    let (label, data) = raw
+        .rsplit_once('=')
+        .ok_or_else(|| String::from("expected Label=data"))?;
+    let (label, data) = (label.trim(), data.trim());
+    if label.is_empty() || data.is_empty() {
+        return Err("expected non-empty Label=data".into());
+    }
+    if data.len() > 64 {
+        return Err("button data must be at most 64 bytes".into());
+    }
+    Ok(Button {
+        label: label.to_string(),
+        data: data.to_string(),
+    })
 }
 
 fn parse_choice(raw: &str) -> Result<AskChoice, String> {
@@ -135,6 +166,30 @@ fn run() -> Result<(), String> {
             }
             let answer = response.answer.unwrap_or_default();
             println!("{answer}");
+            Ok(())
+        }
+        Command::Post {
+            chat_id,
+            edit_message_id,
+            buttons,
+            text,
+        } => {
+            let text = message_text(text)?;
+            let response = raw_call(
+                instance.as_deref(),
+                Request::Post {
+                    text,
+                    chat_id,
+                    buttons,
+                    edit_message_id,
+                },
+            )?;
+            if !response.ok {
+                return Err(response.error.unwrap_or_else(|| "post failed".into()));
+            }
+            if let Some(message_id) = response.message_id {
+                println!("{message_id}");
+            }
             Ok(())
         }
         Command::Ping => client_call(instance.as_deref(), Request::Ping),
@@ -243,6 +298,15 @@ fn env_var(key: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_button_label_data() {
+        let b = parse_button("Auto-confirm=w:abc").unwrap();
+        assert_eq!(b.label, "Auto-confirm");
+        assert_eq!(b.data, "w:abc");
+        assert!(parse_button("nodata").is_err());
+        assert!(parse_button(&format!("x={}", "d".repeat(65))).is_err());
+    }
 
     #[test]
     fn parse_choice_id_label() {

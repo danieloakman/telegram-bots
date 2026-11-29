@@ -8,7 +8,7 @@ use frankenstein::updates::{Update, UpdateContent};
 use uuid::Uuid;
 
 use crate::commands;
-use crate::ipc::AskChoice;
+use crate::ipc::{AskChoice, Button};
 use crate::proc::{self, ProcOutput};
 use crate::settings::{RunnableCommand, Settings};
 use crate::state::{PendingAsk, Shared};
@@ -37,6 +37,8 @@ struct CommandCtx<'a> {
     raw_text: &'a str,
     /// Text of the message this one replies to (reply chains).
     reply_to_text: Option<&'a str>,
+    /// Extra env for the script (e.g. callback data).
+    extra_env: Vec<(&'static str, String)>,
 }
 
 impl App {
@@ -206,6 +208,7 @@ impl App {
                         guest_query_id: guest,
                         raw_text: text,
                         reply_to_text: reply_to_text.as_deref(),
+                        extra_env: Vec::new(),
                     },
                     state,
                 );
@@ -232,6 +235,7 @@ impl App {
                     guest_query_id: guest,
                     raw_text: text,
                     reply_to_text: reply_to_text.as_deref(),
+                    extra_env: Vec::new(),
                 },
                 state,
             );
@@ -240,10 +244,15 @@ impl App {
         Ok(())
     }
 
-    fn handle_callback(&self, callback: CallbackQuery, state: &Shared) -> Result<(), String> {
+    fn handle_callback(
+        self: &Arc<Self>,
+        callback: CallbackQuery,
+        state: &Arc<Shared>,
+    ) -> Result<(), String> {
         let data = callback.data.clone().unwrap_or_default();
         let Some((ask_id, choice_id)) = telegram::parse_choice_callback(&data) else {
             let _ = self.telegram.answer_callback(&callback.id, None);
+            self.route_callback(&callback, data, state);
             return Ok(());
         };
         let Some(ask) = state.pending_ask(&ask_id) else {
@@ -285,6 +294,47 @@ impl App {
         Ok(())
     }
 
+    /// Hand a non-ask button press to `callbackCommand` (off the poll thread).
+    fn route_callback(
+        self: &Arc<Self>,
+        callback: &CallbackQuery,
+        data: String,
+        state: &Arc<Shared>,
+    ) {
+        let Some(command) = &self.settings.callback_command else {
+            return;
+        };
+        let user_id = Some(callback.from.id);
+        if !self.settings.allows_user(user_id) {
+            log::info!("ignored callback from disallowed user_id={user_id:?}");
+            return;
+        }
+        let Some(EditTarget::Chat {
+            chat_id,
+            message_id,
+        }) = callback_edit_target(callback)
+        else {
+            return;
+        };
+        self.spawn_command(
+            "callback",
+            command,
+            "",
+            CommandCtx {
+                chat_id,
+                user_id: user_id.map(|id| id as i64),
+                guest_query_id: None,
+                raw_text: "",
+                reply_to_text: None,
+                extra_env: vec![
+                    ("TELEGRAM_BOTS_CALLBACK_DATA", data),
+                    ("TELEGRAM_BOTS_CALLBACK_MESSAGE_ID", message_id.to_string()),
+                ],
+            },
+            state,
+        );
+    }
+
     fn spawn_command(
         self: &Arc<Self>,
         label: &str,
@@ -310,6 +360,9 @@ impl App {
         cmd.env("TELEGRAM_BOTS_TEXT", ctx.raw_text);
         if let Some(reply) = ctx.reply_to_text {
             cmd.env("TELEGRAM_BOTS_REPLY_TO_TEXT", reply);
+        }
+        for (key, value) in &ctx.extra_env {
+            cmd.env(key, value);
         }
         let context = serde_json::to_string(&self.settings.context).unwrap_or_else(|_| "{}".into());
         cmd.env("TELEGRAM_BOTS_CONTEXT", context);
@@ -374,6 +427,47 @@ impl App {
         let body = format_message(role, text, None, false);
         let chat_id = self.primary_chat()?;
         self.telegram.send(chat_id, &body, None)
+    }
+
+    /// Send or edit a plain message with callback-data buttons; returns its message id.
+    pub fn send_raw(
+        &self,
+        chat_id: Option<i64>,
+        text: &str,
+        buttons: &[Button],
+        edit_message_id: Option<i32>,
+    ) -> Result<i32, String> {
+        let chat_id = match chat_id {
+            Some(id) => id,
+            None => self.primary_chat()?,
+        };
+        let markup = if buttons.is_empty() {
+            None
+        } else {
+            if let Some(bad) = buttons
+                .iter()
+                .find(|b| b.data.len() > 64 || b.data.starts_with("a:"))
+            {
+                return Err(format!(
+                    "invalid button data {:?} (max 64 bytes, no `a:` prefix)",
+                    bad.data
+                ));
+            }
+            Some(telegram::data_keyboard(buttons))
+        };
+        match edit_message_id {
+            Some(message_id) => {
+                let target = EditTarget::Chat {
+                    chat_id,
+                    message_id,
+                };
+                // Empty keyboard clears buttons when none are given.
+                let markup = markup.or_else(|| Some(telegram::empty_keyboard()));
+                self.telegram.edit(&target, text, markup)?;
+                Ok(message_id)
+            }
+            None => self.telegram.send(chat_id, text, markup),
+        }
     }
 
     pub fn ask(&self, state: &Shared, opts: AskOpts<'_>) -> Result<(String, String), String> {

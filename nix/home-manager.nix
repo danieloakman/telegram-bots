@@ -111,10 +111,44 @@ let
         '';
       };
 
+      orca = lib.mkOption {
+        type = lib.types.nullOr (lib.types.submodule orcaModule);
+        default = null;
+        description = ''
+          Route free-form messages from allowed users in private chats to an
+          Orca bot instead of running defaultCommand. Slash commands still run.
+          Requires non-empty allowedUserIds; mutually exclusive with
+          defaultCommand and callbackCommand.
+        '';
+      };
+
       commands = lib.mkOption {
         type = lib.types.attrsOf (lib.types.submodule commandModule);
         default = { };
         description = "Slash commands (key = primary name, no leading /).";
+      };
+    };
+  };
+
+  orcaModule = {
+    options = {
+      bot = lib.mkOption {
+        type = lib.types.str;
+        example = "BrownFam";
+        description = "Orca bot name that receives handoffs (`--to bot:<name>`).";
+      };
+      package = lib.mkOption {
+        type = lib.types.nullOr lib.types.package;
+        default = null;
+        description = ''
+          Orca CLI package. When null the daemon uses `orca` from PATH
+          (or the absolute path in `TELEGRAM_BOTS_ORCA_CLI`).
+        '';
+      };
+      timeoutSec = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 30;
+        description = "Kill the handoff send after this many seconds.";
       };
     };
   };
@@ -206,6 +240,12 @@ let
       if inst.defaultCommand != null then runnableSettings inst.defaultCommand else null;
     callbackCommand =
       if inst.callbackCommand != null then runnableSettings inst.callbackCommand else null;
+    orca =
+      if inst.orca != null then {
+        bot = inst.orca.bot;
+        timeoutSec = inst.orca.timeoutSec;
+        cli = if inst.orca.package != null then lib.getExe inst.orca.package else null;
+      } else null;
     commands = lib.mapAttrs (_: cmd: {
       inherit (cmd) description aliases;
     } // runnableSettings cmd) inst.commands;
@@ -231,10 +271,20 @@ in
   };
 
   config = lib.mkIf (enabledInstances != { }) {
-    assertions = lib.mapAttrsToList (name: inst: {
-      assertion = inst.chatIds != [ ];
-      message = "services.telegram-bots.instances.${name}.chatIds must be non-empty.";
-    }) enabledInstances;
+    assertions = lib.concatLists (lib.mapAttrsToList (name: inst: [
+      {
+        assertion = inst.chatIds != [ ];
+        message = "services.telegram-bots.instances.${name}.chatIds must be non-empty.";
+      }
+      {
+        assertion = inst.orca == null || inst.allowedUserIds != [ ];
+        message = "services.telegram-bots.instances.${name}.orca requires non-empty allowedUserIds.";
+      }
+      {
+        assertion = inst.orca == null || (inst.defaultCommand == null && inst.callbackCommand == null);
+        message = "services.telegram-bots.instances.${name}.orca is mutually exclusive with defaultCommand and callbackCommand.";
+      }
+    ]) enabledInstances);
 
     home.packages = [ cfg.package ];
 

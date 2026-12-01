@@ -1,14 +1,17 @@
+use std::collections::HashMap;
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use frankenstein::types::{CallbackQuery, Message};
+use frankenstein::types::{CallbackQuery, ChatType, Message};
 use frankenstein::updates::{Update, UpdateContent};
 use uuid::Uuid;
 
 use crate::commands;
 use crate::ipc::{AskChoice, Button};
+use crate::orca::{Notice, Orca};
 use crate::proc::{self, ProcOutput};
 use crate::settings::{RunnableCommand, Settings};
 use crate::state::{PendingAsk, Shared};
@@ -17,6 +20,14 @@ use crate::telegram::{self, EditTarget, Telegram};
 pub struct App {
     settings: Settings,
     telegram: Telegram,
+    orca: Option<Orca>,
+    /// Per-Telegram-chat queues so sends for one chat never overlap.
+    orca_queues: Mutex<HashMap<i64, Sender<OrcaJob>>>,
+}
+
+struct OrcaJob {
+    user_id: i64,
+    text: String,
 }
 
 /// Options for a blocking ask (free-text or inline-keyboard choices).
@@ -42,8 +53,13 @@ struct CommandCtx<'a> {
 }
 
 impl App {
-    pub fn new(settings: Settings, telegram: Telegram) -> Self {
-        Self { settings, telegram }
+    pub fn new(settings: Settings, telegram: Telegram, orca: Option<Orca>) -> Self {
+        Self {
+            settings,
+            telegram,
+            orca,
+            orca_queues: Mutex::new(HashMap::new()),
+        }
     }
 
     /// Long-poll Telegram. Takes `Arc<Self>` so slash/default commands can run on a
@@ -78,9 +94,12 @@ impl App {
 
     fn handle(self: &Arc<Self>, update: Update, state: &Arc<Shared>) -> Result<(), String> {
         match update.content {
-            UpdateContent::Message(message) => {
-                self.handle_message(*message, state, /* guest_query_id */ None)
-            }
+            UpdateContent::Message(message) => self.handle_message(
+                *message,
+                state,
+                /* guest_query_id */ None,
+                i64::from(update.update_id),
+            ),
             UpdateContent::GuestMessage(message) => {
                 if !self.settings.guest_mode {
                     return Ok(());
@@ -90,7 +109,7 @@ impl App {
                     log::info!("guest message without guest_query_id");
                     return Ok(());
                 }
-                self.handle_message(*message, state, guest_query_id)
+                self.handle_message(*message, state, guest_query_id, i64::from(update.update_id))
             }
             UpdateContent::CallbackQuery(callback) => self.handle_callback(*callback, state),
             _ => Ok(()),
@@ -102,6 +121,7 @@ impl App {
         message: Message,
         state: &Arc<Shared>,
         guest_query_id: Option<String>,
+        update_id: i64,
     ) -> Result<(), String> {
         let chat_id = message.chat.id;
         if !self.settings.allows_chat(chat_id) && !self.settings.chat_ids.contains(&chat_id) {
@@ -239,9 +259,105 @@ impl App {
                 },
                 state,
             );
+        } else if self.orca.is_some() {
+            self.route_orca(&message, text, uid, guest.is_some(), update_id, state);
         }
 
         Ok(())
+    }
+
+    /// Queue a free-form private message from an allowed user for the Orca bot.
+    fn route_orca(
+        self: &Arc<Self>,
+        message: &Message,
+        text: &str,
+        user_id: Option<i64>,
+        guest: bool,
+        update_id: i64,
+        state: &Arc<Shared>,
+    ) {
+        // Fail closed: private chats, explicit allowed user, no guest queries, no forwards.
+        let Some(user_id) = user_id else { return };
+        if guest {
+            log::debug!("orca: ignored guest message");
+            return;
+        }
+        if message.forward_origin.is_some() {
+            log::debug!(
+                "orca: ignored forwarded message chat_id={}",
+                message.chat.id
+            );
+            return;
+        }
+        if message.chat.type_field != ChatType::Private
+            || !self.settings.allowed_user_ids.contains(&user_id)
+        {
+            log::info!(
+                "orca: ignored non-private message chat_id={}",
+                message.chat.id
+            );
+            return;
+        }
+        let chat_id = message.chat.id;
+        // Without a stored update_id high-water mark, duplicates cannot be detected, so skip
+        // anything sent before this daemon started rather than re-deliver old updates.
+        if !state.orca_dedupe_known() && state.predates_start(message.date) {
+            log::info!("orca: skipped message older than daemon start chat_id={chat_id}");
+            return;
+        }
+        match state.claim_orca_update(update_id) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(err) => {
+                log::error!("orca: {err}");
+                self.deliver_text(
+                    chat_id,
+                    None,
+                    "❌ Orca route could not record this message (state dir not writable); not sent.",
+                    state,
+                );
+                return;
+            }
+        }
+        let job = OrcaJob {
+            user_id,
+            text: text.to_string(),
+        };
+        let mut queues = self.orca_queues.lock().expect("orca_queues lock");
+        let tx = queues.entry(chat_id).or_insert_with(|| {
+            let (tx, rx) = mpsc::channel::<OrcaJob>();
+            let app = Arc::clone(self);
+            let state = Arc::clone(state);
+            thread::spawn(move || {
+                for job in rx {
+                    app.run_orca_job(chat_id, job, &state);
+                }
+            });
+            tx
+        });
+        let _ = tx.send(job);
+    }
+
+    fn run_orca_job(&self, chat_id: i64, job: OrcaJob, state: &Shared) {
+        let Some(orca) = &self.orca else { return };
+        match orca.deliver(state, chat_id, job.user_id, &job.text) {
+            Ok(Notice::None) => log::info!("orca: handed off chat_id={chat_id}"),
+            Ok(notice) => {
+                log::warn!("orca: handed off chat_id={chat_id} with {notice:?}");
+                let text = match notice {
+                    Notice::NotLinked => {
+                        "⚠️ Sent to Orca, but its chat could not be found yet. The next message will retry linking it."
+                    }
+                    _ => "⚠️ Sent to Orca, but the chat link could not be saved. Check the state dir.",
+                };
+                self.deliver_text(chat_id, None, text, state);
+            }
+            Err(err) => {
+                log::error!("orca: handoff failed chat_id={chat_id}: {err}");
+                let reply = format!("❌ Could not reach Orca: {}", sanitize_command_error(&err));
+                self.deliver_text(chat_id, None, &reply, state);
+            }
+        }
     }
 
     fn handle_callback(
@@ -716,6 +832,118 @@ mod tests {
             r#","reply_to_message":{"message_id":1,"date":0,"chat":{"id":1,"type":"group"},"text":"Log both, or just one?"}"#,
         );
         assert_eq!(reply_text(&msg).as_deref(), Some("Log both, or just one?"));
+    }
+
+    fn orca_app(dir: &std::path::Path, state_dir: &std::path::Path) -> (Arc<App>, Arc<Shared>) {
+        let settings: Settings = serde_json::from_str(
+            r#"{"instance":"fam","chatIds":[1],"allowedUserIds":[42],"orca":{"bot":"BrownFam"}}"#,
+        )
+        .unwrap();
+        let cli = crate::orca::tests::fake_cli(
+            dir,
+            r#"{"ok":true}"#,
+            &crate::orca::tests::chats_with_new(),
+        );
+        let app = App::new(
+            settings,
+            Telegram::new("test-token"),
+            Some(crate::orca::tests::orca(cli)),
+        );
+        (Arc::new(app), Shared::load(state_dir).unwrap())
+    }
+
+    /// Message dated far in the future so it never predates daemon start.
+    fn tg_message(chat_type: &str, extra: &str) -> Message {
+        tg_message_at(chat_type, extra, 4_102_444_800)
+    }
+
+    fn tg_message_at(chat_type: &str, extra: &str, date: u64) -> Message {
+        serde_json::from_str(&format!(
+            r#"{{"message_id":2,"date":{date},"chat":{{"id":1,"type":"{chat_type}"}},"text":"hi"{extra}}}"#
+        ))
+        .unwrap()
+    }
+
+    fn temp_case(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("tb-{tag}-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Wait (bounded) until the fake CLI has received the message whose text is `text`.
+    /// Jobs for one chat run in FIFO order, so every earlier job has been sent by then.
+    fn wait_for_text(dir: &std::path::Path, text: &str) {
+        for _ in 0..400 {
+            let stdin = std::fs::read_to_string(dir.join("stdin")).unwrap_or_default();
+            if stdin.contains(&format!("```text\n{text}\n```")) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        panic!("timed out waiting for message {text:?} to reach the fake orca");
+    }
+
+    fn send_count(dir: &std::path::Path) -> usize {
+        std::fs::read_to_string(dir.join("calls"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.starts_with("orchestration send"))
+            .count()
+    }
+
+    #[test]
+    fn route_orca_rejects_ungated_messages() {
+        let dir = temp_case("gate");
+        let (app, state) = orca_app(&dir, &dir.join("state"));
+        let private = tg_message("private", "");
+        let forwarded = tg_message(
+            "private",
+            r#","forward_origin":{"type":"hidden_user","date":0,"sender_user_name":"x"}"#,
+        );
+        let group = tg_message("group", "");
+        let old = tg_message_at("private", "", 0);
+
+        app.route_orca(&group, "group", Some(42), false, 1, &state);
+        app.route_orca(&forwarded, "forwarded", Some(42), false, 2, &state);
+        app.route_orca(&private, "guest", Some(42), true, 3, &state);
+        app.route_orca(&private, "stranger", Some(7), false, 4, &state);
+        app.route_orca(&private, "anonymous", None, false, 5, &state);
+        // Dedupe state unknown + message older than the daemon: skipped.
+        app.route_orca(&old, "old", Some(42), false, 6, &state);
+        // Sentinel: if any rejected message had been queued it would be sent before this one.
+        app.route_orca(&private, "sentinel", Some(42), false, 7, &state);
+        wait_for_text(&dir, "sentinel");
+        assert_eq!(send_count(&dir), 1, "only the sentinel is sent");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn route_orca_dedupes_update_ids_and_links_chat() {
+        let dir = temp_case("dedupe");
+        let (app, state) = orca_app(&dir, &dir.join("state"));
+        let private = tg_message("private", "");
+        app.route_orca(&private, "first", Some(42), false, 10, &state);
+        app.route_orca(&private, "dup", Some(42), false, 10, &state);
+        app.route_orca(&private, "older", Some(42), false, 9, &state);
+        app.route_orca(&private, "second", Some(42), false, 11, &state);
+        wait_for_text(&dir, "second");
+        assert_eq!(send_count(&dir), 2, "duplicate and older update dropped");
+        assert_eq!(state.orca_chat(1).as_deref(), Some("c-new"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn route_orca_skips_old_messages_only_when_dedupe_state_is_unknown() {
+        let dir = temp_case("known");
+        let state_dir = dir.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::write(state_dir.join("orca-last-update"), "5").unwrap();
+        let (app, state) = orca_app(&dir, &state_dir);
+        assert!(state.orca_dedupe_known());
+        let old = tg_message_at("private", "", 0);
+        app.route_orca(&old, "old-but-new-id", Some(42), false, 6, &state);
+        wait_for_text(&dir, "old-but-new-id");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

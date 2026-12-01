@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -48,6 +48,15 @@ pub struct AskWaiter {
 pub struct Shared {
     dir: PathBuf,
     offset: Mutex<Option<i64>>,
+    /// Telegram chat id → Orca chat id (persisted in `orca-chats.json`).
+    orca_chats: Mutex<HashMap<i64, String>>,
+    /// Telegram chat id → nonce of a `--chat new` send whose Orca chat is not linked yet
+    /// (persisted in `orca-pending.json`).
+    orca_pending: Mutex<HashMap<i64, String>>,
+    /// Daemon start (unix secs). Without a readable `orca-last-update`, older messages are skipped.
+    started_at: u64,
+    /// Highest update_id already handed to the Orca route (persisted).
+    orca_last_update: Mutex<Option<i64>>,
     /// message_id → ask id
     by_message: Mutex<HashMap<i32, String>>,
     /// inline_message_id → ask id
@@ -56,6 +65,60 @@ pub struct Shared {
     waiters: Mutex<HashMap<String, Arc<AskWaiter>>>,
     /// Guest query ids already answered (answerGuestQuery is one-shot).
     consumed_guest_queries: Mutex<HashSet<String>>,
+}
+
+/// Write via a temp file in the same dir, fsync, then rename, so readers never see a torn file.
+fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let tmp = path.with_extension("tmp");
+    let mut file = fs::File::create(&tmp)?;
+    file.write_all(data)?;
+    file.sync_all()?;
+    fs::rename(&tmp, path)?;
+    if let Some(dir) = path.parent() {
+        if let Ok(dir) = fs::File::open(dir) {
+            let _ = dir.sync_all();
+        }
+    }
+    Ok(())
+}
+
+/// Load a persisted `i64 → String` map. Missing file ⇒ empty. A file that does not parse is
+/// moved aside to `<name>.corrupt-<unix nanos>` and the map starts empty; any other read
+/// error (permissions, I/O) is returned so the daemon refuses to start instead of
+/// overwriting good data later.
+fn load_map(dir: &Path, name: &str) -> Result<HashMap<i64, String>, String> {
+    let path = dir.join(name);
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
+            return Ok(set_aside_corrupt(dir, name, &err.to_string()))
+        }
+        Err(err) => return Err(format!("reading {name}: {err}")),
+    };
+    match serde_json::from_str(&text) {
+        Ok(map) => Ok(map),
+        Err(err) => Ok(set_aside_corrupt(dir, name, &err.to_string())),
+    }
+}
+
+fn set_aside_corrupt(dir: &Path, name: &str, detail: &str) -> HashMap<i64, String> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let aside = format!("{name}.corrupt-{nanos}");
+    log::warn!("{name} is corrupt ({detail}); moving it to {aside}");
+    if let Err(err) = fs::rename(dir.join(name), dir.join(&aside)) {
+        log::warn!("could not move corrupt {name}: {err}");
+    }
+    HashMap::new()
+}
+
+fn save_map(dir: &Path, name: &str, map: &HashMap<i64, String>) -> Result<(), String> {
+    let json = serde_json::to_string(map).map_err(|err| err.to_string())?;
+    write_atomic(&dir.join(name), json.as_bytes()).map_err(|err| format!("writing {name}: {err}"))
 }
 
 impl Shared {
@@ -77,9 +140,21 @@ impl Shared {
         } else {
             None
         };
+        let orca_chats = load_map(dir, "orca-chats.json")?;
+        let orca_pending = load_map(dir, "orca-pending.json")?;
+        let orca_last_update = fs::read_to_string(dir.join("orca-last-update"))
+            .ok()
+            .and_then(|text| text.trim().parse::<i64>().ok());
         Ok(Arc::new(Self {
             dir: dir.to_path_buf(),
             offset: Mutex::new(offset),
+            orca_chats: Mutex::new(orca_chats),
+            orca_pending: Mutex::new(orca_pending),
+            started_at: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+            orca_last_update: Mutex::new(orca_last_update),
             by_message: Mutex::new(HashMap::new()),
             by_inline: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
@@ -94,8 +169,72 @@ impl Shared {
 
     pub fn set_offset(&self, offset: i64) -> Result<(), String> {
         *self.offset.lock().expect("offset lock") = Some(offset);
-        fs::write(self.dir.join("offset"), offset.to_string())
+        write_atomic(&self.dir.join("offset"), offset.to_string().as_bytes())
             .map_err(|err| format!("writing offset: {err}"))
+    }
+
+    pub fn orca_chat(&self, telegram_chat: i64) -> Option<String> {
+        self.orca_chats
+            .lock()
+            .expect("orca_chats lock")
+            .get(&telegram_chat)
+            .cloned()
+    }
+
+    /// Link (or with `None`, unlink) a Telegram chat. The in-memory map is updated even if
+    /// the save fails.
+    pub fn set_orca_chat(&self, telegram_chat: i64, orca_chat: Option<&str>) -> Result<(), String> {
+        let mut chats = self.orca_chats.lock().expect("orca_chats lock");
+        match orca_chat {
+            Some(id) => chats.insert(telegram_chat, id.to_string()),
+            None => chats.remove(&telegram_chat),
+        };
+        save_map(&self.dir, "orca-chats.json", &chats)
+    }
+
+    pub fn orca_pending(&self, telegram_chat: i64) -> Option<String> {
+        self.orca_pending
+            .lock()
+            .expect("orca_pending lock")
+            .get(&telegram_chat)
+            .cloned()
+    }
+
+    pub fn set_orca_pending(&self, telegram_chat: i64, nonce: Option<&str>) -> Result<(), String> {
+        let mut pending = self.orca_pending.lock().expect("orca_pending lock");
+        match nonce {
+            Some(n) => pending.insert(telegram_chat, n.to_string()),
+            None => pending.remove(&telegram_chat),
+        };
+        save_map(&self.dir, "orca-pending.json", &pending)
+    }
+
+    /// True when a persisted `update_id` high-water mark is loaded, so duplicates are detectable.
+    pub fn orca_dedupe_known(&self) -> bool {
+        self.orca_last_update
+            .lock()
+            .expect("orca_last_update lock")
+            .is_some()
+    }
+
+    /// True if a message dated `date` (unix secs) predates this daemon run.
+    pub fn predates_start(&self, date: u64) -> bool {
+        date < self.started_at
+    }
+
+    /// Records `update_id` as handled; false if it (or a later one) was already handled.
+    pub fn claim_orca_update(&self, update_id: i64) -> Result<bool, String> {
+        let mut last = self.orca_last_update.lock().expect("orca_last_update lock");
+        if last.is_some_and(|seen| update_id <= seen) {
+            return Ok(false);
+        }
+        write_atomic(
+            &self.dir.join("orca-last-update"),
+            update_id.to_string().as_bytes(),
+        )
+        .map_err(|err| format!("writing orca-last-update: {err}"))?;
+        *last = Some(update_id);
+        Ok(true)
     }
 
     /// Returns true the first time `guest_query_id` is seen (caller should answerGuestQuery).
@@ -260,6 +399,102 @@ mod tests {
         assert_eq!(answer, "yes");
         assert!(state.ask_id_for_message(10).is_none());
         assert!(state.latest_ask_id().is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn orca_state_persists() {
+        let dir = temp_dir();
+        let state = Shared::load(&dir).unwrap();
+        assert!(state.orca_chat(5).is_none());
+        assert!(!state.orca_dedupe_known());
+        state.set_orca_chat(5, Some("chat-a")).unwrap();
+        state.set_orca_pending(6, Some("nonce6")).unwrap();
+        assert!(state.claim_orca_update(10).unwrap());
+        assert!(!state.claim_orca_update(10).unwrap());
+        assert!(!state.claim_orca_update(9).unwrap());
+        let reloaded = Shared::load(&dir).unwrap();
+        assert_eq!(reloaded.orca_chat(5).as_deref(), Some("chat-a"));
+        assert_eq!(reloaded.orca_pending(6).as_deref(), Some("nonce6"));
+        assert!(reloaded.orca_dedupe_known());
+        assert!(!reloaded.claim_orca_update(10).unwrap());
+        assert!(reloaded.claim_orca_update(11).unwrap());
+        reloaded.set_orca_chat(5, None).unwrap();
+        reloaded.set_orca_pending(6, None).unwrap();
+        let again = Shared::load(&dir).unwrap();
+        assert!(again.orca_chat(5).is_none() && again.orca_pending(6).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn corrupt_files(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n.contains(".corrupt-"))
+            .collect()
+    }
+
+    #[test]
+    fn corrupt_orca_chats_is_moved_aside_without_overwriting_evidence() {
+        let dir = temp_dir();
+        fs::write(dir.join("orca-chats.json"), "{\"5\": \"chat-a\"").unwrap();
+        let state = Shared::load(&dir).unwrap();
+        assert!(state.orca_chat(5).is_none());
+        assert!(!dir.join("orca-chats.json").exists());
+        assert_eq!(corrupt_files(&dir).len(), 1);
+        state.set_orca_chat(5, Some("chat-b")).unwrap();
+        assert_eq!(
+            Shared::load(&dir).unwrap().orca_chat(5).as_deref(),
+            Some("chat-b")
+        );
+        // A second corruption keeps both pieces of evidence.
+        fs::write(dir.join("orca-chats.json"), "garbage").unwrap();
+        Shared::load(&dir).unwrap();
+        assert_eq!(corrupt_files(&dir).len(), 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unreadable_orca_chats_fails_loudly() {
+        let dir = temp_dir();
+        // A directory in place of the file: read fails with a non-NotFound, non-parse error.
+        fs::create_dir(dir.join("orca-chats.json")).unwrap();
+        let err = Shared::load(&dir).err().expect("load must fail");
+        assert!(err.contains("orca-chats.json"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn orca_writes_leave_no_temp_files() {
+        let dir = temp_dir();
+        let state = Shared::load(&dir).unwrap();
+        state.set_orca_chat(1, Some("a")).unwrap();
+        state.set_orca_pending(1, Some("n")).unwrap();
+        state.set_offset(4).unwrap();
+        assert!(state.claim_orca_update(3).unwrap());
+        let names: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert!(names.iter().all(|n| !n.ends_with(".tmp")), "{names:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn orca_chat_kept_in_memory_when_save_fails() {
+        let dir = temp_dir();
+        let state = Shared::load(&dir).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(state.set_orca_chat(1, Some("a")).is_err());
+        assert_eq!(state.orca_chat(1).as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn predates_start_compares_message_date() {
+        let dir = temp_dir();
+        let state = Shared::load(&dir).unwrap();
+        assert!(state.predates_start(0));
+        assert!(!state.predates_start(u64::MAX));
         let _ = fs::remove_dir_all(&dir);
     }
 

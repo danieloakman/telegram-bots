@@ -35,8 +35,28 @@ pub struct Settings {
     /// (data in `TELEGRAM_BOTS_CALLBACK_DATA`).
     #[serde(default)]
     pub callback_command: Option<RunnableCommand>,
+    /// Routes free-form private messages from allowed users to an Orca bot.
+    #[serde(default)]
+    pub orca: Option<OrcaSettings>,
     #[serde(default)]
     pub commands: BTreeMap<String, CommandSettings>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrcaSettings {
+    /// Orca bot name (`--to bot:<name>`).
+    pub bot: String,
+    /// Absolute path to the Orca CLI; falls back to `orca` on PATH.
+    #[serde(default)]
+    pub cli: Option<String>,
+    /// Timeout for the handoff send only.
+    #[serde(default = "default_orca_timeout")]
+    pub timeout_sec: u64,
+}
+
+fn default_orca_timeout() -> u64 {
+    30
 }
 
 fn default_timezone() -> String {
@@ -106,6 +126,25 @@ impl Settings {
         if let Some(callback) = &settings.callback_command {
             if callback.command.trim().is_empty() {
                 return Err("callbackCommand.command must be non-empty".into());
+            }
+        }
+        if let Some(orca) = &settings.orca {
+            if orca.bot.trim().is_empty() {
+                return Err("orca.bot must be non-empty".into());
+            }
+            if orca.timeout_sec == 0 {
+                return Err("orca.timeoutSec must be positive".into());
+            }
+            if orca.cli.as_deref().is_some_and(|cli| !cli.starts_with('/')) {
+                return Err("orca.cli must be an absolute path".into());
+            }
+            if settings.allowed_user_ids.is_empty() {
+                return Err("orca requires non-empty allowedUserIds".into());
+            }
+            if settings.default_command.is_some() || settings.callback_command.is_some() {
+                return Err(
+                    "orca is mutually exclusive with defaultCommand/callbackCommand".into(),
+                );
             }
         }
         for (name, command) in &settings.commands {
@@ -194,6 +233,47 @@ mod tests {
     }
 
     #[test]
+    fn load_parses_orca() {
+        let path = temp_settings(
+            r#"{"instance":"fam","chatIds":[1],"allowedUserIds":[1],"orca":{"bot":"BrownFam"}}"#,
+        );
+        let settings = Settings::load(&path).unwrap();
+        let _ = fs::remove_file(&path);
+        let orca = settings.orca.unwrap();
+        assert_eq!(orca.bot, "BrownFam");
+        assert_eq!(orca.timeout_sec, 30);
+        assert!(orca.cli.is_none());
+    }
+
+    #[test]
+    fn load_rejects_relative_orca_cli() {
+        let path = temp_settings(
+            r#"{"instance":"fam","chatIds":[1],"allowedUserIds":[1],"orca":{"bot":"B","cli":"orca"}}"#,
+        );
+        let err = Settings::load(&path).unwrap_err();
+        let _ = fs::remove_file(&path);
+        assert!(err.contains("absolute"));
+    }
+
+    #[test]
+    fn load_rejects_orca_without_allowed_users() {
+        let path = temp_settings(r#"{"instance":"fam","chatIds":[1],"orca":{"bot":"B"}}"#);
+        let err = Settings::load(&path).unwrap_err();
+        let _ = fs::remove_file(&path);
+        assert!(err.contains("allowedUserIds"));
+    }
+
+    #[test]
+    fn load_rejects_orca_with_default_command() {
+        let path = temp_settings(
+            r#"{"instance":"fam","chatIds":[1],"allowedUserIds":[1],"orca":{"bot":"B"},"defaultCommand":{"command":"/bin/echo"}}"#,
+        );
+        let err = Settings::load(&path).unwrap_err();
+        let _ = fs::remove_file(&path);
+        assert!(err.contains("mutually exclusive"));
+    }
+
+    #[test]
     fn load_rejects_empty_chat_ids() {
         let path = temp_settings(r#"{"instance":"agent","chatIds":[]}"#);
         let err = Settings::load(&path).unwrap_err();
@@ -224,6 +304,7 @@ mod tests {
             features: Features::default(),
             default_command: None,
             callback_command: None,
+            orca: None,
             commands: BTreeMap::new(),
         };
         assert!(settings.allows_user(Some(42)));
@@ -244,6 +325,7 @@ mod tests {
             features: Features::default(),
             default_command: None,
             callback_command: None,
+            orca: None,
             commands: BTreeMap::new(),
         };
         assert!(settings.allows_user(Some(7)));

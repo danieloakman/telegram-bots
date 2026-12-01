@@ -48,6 +48,10 @@ pub struct AskWaiter {
 pub struct Shared {
     dir: PathBuf,
     offset: Mutex<Option<i64>>,
+    /// Telegram chat id → Orca chat id (persisted in `orca-chats.json`).
+    orca_chats: Mutex<HashMap<i64, String>>,
+    /// Highest update_id already handed to the Orca route (persisted).
+    orca_last_update: Mutex<Option<i64>>,
     /// message_id → ask id
     by_message: Mutex<HashMap<i32, String>>,
     /// inline_message_id → ask id
@@ -77,9 +81,19 @@ impl Shared {
         } else {
             None
         };
+        let orca_chats = match fs::read_to_string(dir.join("orca-chats.json")) {
+            Ok(text) => serde_json::from_str(&text)
+                .map_err(|err| format!("parsing orca-chats.json: {err}"))?,
+            Err(_) => HashMap::new(),
+        };
+        let orca_last_update = fs::read_to_string(dir.join("orca-last-update"))
+            .ok()
+            .and_then(|text| text.trim().parse::<i64>().ok());
         Ok(Arc::new(Self {
             dir: dir.to_path_buf(),
             offset: Mutex::new(offset),
+            orca_chats: Mutex::new(orca_chats),
+            orca_last_update: Mutex::new(orca_last_update),
             by_message: Mutex::new(HashMap::new()),
             by_inline: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
@@ -96,6 +110,34 @@ impl Shared {
         *self.offset.lock().expect("offset lock") = Some(offset);
         fs::write(self.dir.join("offset"), offset.to_string())
             .map_err(|err| format!("writing offset: {err}"))
+    }
+
+    pub fn orca_chat(&self, telegram_chat: i64) -> Option<String> {
+        self.orca_chats
+            .lock()
+            .expect("orca_chats lock")
+            .get(&telegram_chat)
+            .cloned()
+    }
+
+    pub fn set_orca_chat(&self, telegram_chat: i64, orca_chat: &str) -> Result<(), String> {
+        let mut chats = self.orca_chats.lock().expect("orca_chats lock");
+        chats.insert(telegram_chat, orca_chat.to_string());
+        let json = serde_json::to_string(&*chats).map_err(|err| err.to_string())?;
+        fs::write(self.dir.join("orca-chats.json"), json)
+            .map_err(|err| format!("writing orca-chats.json: {err}"))
+    }
+
+    /// Records `update_id` as handled; false if it (or a later one) was already handled.
+    pub fn claim_orca_update(&self, update_id: i64) -> Result<bool, String> {
+        let mut last = self.orca_last_update.lock().expect("orca_last_update lock");
+        if last.is_some_and(|seen| update_id <= seen) {
+            return Ok(false);
+        }
+        fs::write(self.dir.join("orca-last-update"), update_id.to_string())
+            .map_err(|err| format!("writing orca-last-update: {err}"))?;
+        *last = Some(update_id);
+        Ok(true)
     }
 
     /// Returns true the first time `guest_query_id` is seen (caller should answerGuestQuery).
@@ -260,6 +302,22 @@ mod tests {
         assert_eq!(answer, "yes");
         assert!(state.ask_id_for_message(10).is_none());
         assert!(state.latest_ask_id().is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn orca_state_persists() {
+        let dir = temp_dir();
+        let state = Shared::load(&dir).unwrap();
+        assert!(state.orca_chat(5).is_none());
+        state.set_orca_chat(5, "chat-a").unwrap();
+        assert!(state.claim_orca_update(10).unwrap());
+        assert!(!state.claim_orca_update(10).unwrap());
+        assert!(!state.claim_orca_update(9).unwrap());
+        let reloaded = Shared::load(&dir).unwrap();
+        assert_eq!(reloaded.orca_chat(5).as_deref(), Some("chat-a"));
+        assert!(!reloaded.claim_orca_update(10).unwrap());
+        assert!(reloaded.claim_orca_update(11).unwrap());
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -5,16 +5,33 @@ pub struct ProcOutput {
     pub stdout: String,
 }
 
-pub fn run(mut command: Command, timeout: Duration) -> Result<ProcOutput, String> {
+pub fn run(command: Command, timeout: Duration) -> Result<ProcOutput, String> {
+    run_with_input(command, None, timeout)
+}
+
+/// Like `run`, but writes `input` to the child's stdin and closes it.
+pub fn run_with_input(
+    mut command: Command,
+    input: Option<Vec<u8>>,
+    timeout: Duration,
+) -> Result<ProcOutput, String> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let child = command
+    if input.is_some() {
+        command.stdin(Stdio::piped());
+    }
+    let mut child = command
         .spawn()
         .map_err(|err| format!("failed to start process: {err}"))?;
+    if let (Some(data), Some(mut stdin)) = (input, child.stdin.take()) {
+        std::thread::spawn(move || {
+            let _ = std::io::Write::write_all(&mut stdin, &data);
+        });
+    }
     let pid = child.id();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {

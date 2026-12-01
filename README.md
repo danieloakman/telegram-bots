@@ -148,6 +148,44 @@ or `default`), `TELEGRAM_BOTS_CHAT_ID`, `TELEGRAM_BOTS_USER_ID` (if known),
 Set `guestMode = true` to poll `GuestMessage` and route guest text like private
 messages into slash/`defaultCommand`. When false, guest updates are ignored.
 
+### Orca route
+
+`orca.bot` routes free-form messages to an Orca bot instead of
+`defaultCommand`. Slash commands still run as before.
+
+```nix
+services.telegram-bots.instances.brown-fam = {
+  enable = true;
+  chatIds = [ 123 ];
+  allowedUserIds = [ 123 ];   # required
+  tokenFile = …;
+  orca = {
+    bot = "BrownFam";
+    # package = pkgs.orca;    # optional; default: `orca` on PATH
+    # timeoutSec = 30;        # handoff send only
+  };
+};
+```
+
+- Fails closed: needs non-empty `allowedUserIds` (module assertion and daemon
+  startup check); mutually exclusive with `defaultCommand`/`callbackCommand`.
+  Only **private** chats from allowed users are routed; groups are ignored.
+- Each message runs `orca orchestration send --from telegram-bridge:<instance>
+  --to bot:<bot> --type handoff --chat <id|new> --subject "Telegram <chat_id>"
+  --body-file -` (argv, no shell; body on stdin). One Orca chat per Telegram
+  chat; the mapping is stored in `orca-chats.json` in the state dir (delete an
+  entry to start a fresh Orca chat). Sends for one chat are queued, never
+  concurrent.
+- The generated body holds the message (in a fenced, untrusted block), chat id,
+  sender user id, and the reply command
+  `telegram-bots --instance <instance> notify --chat-id <chat_id>`. Replies are
+  bot-initiated; the daemon does not poll the Orca chat.
+- `orca-last-update` in the state dir dedupes by `update_id` across restarts
+  (at-most-once). If the Orca CLI is missing or fails, the error is logged and
+  the user gets one short error message; there are no retries.
+- `TELEGRAM_BOTS_ORCA_CLI` (absolute path) overrides the CLI. Message text is
+  never logged.
+
 ## Develop
 
 ```bash

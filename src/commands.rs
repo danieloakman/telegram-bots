@@ -92,6 +92,7 @@ mod tests {
             features: Features::default(),
             default_command: None,
             callback_command: None,
+            orca: None,
             commands,
         };
         assert_eq!(

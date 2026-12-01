@@ -1,14 +1,17 @@
+use std::collections::HashMap;
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use frankenstein::types::{CallbackQuery, Message};
+use frankenstein::types::{CallbackQuery, ChatType, Message};
 use frankenstein::updates::{Update, UpdateContent};
 use uuid::Uuid;
 
 use crate::commands;
 use crate::ipc::{AskChoice, Button};
+use crate::orca::Orca;
 use crate::proc::{self, ProcOutput};
 use crate::settings::{RunnableCommand, Settings};
 use crate::state::{PendingAsk, Shared};
@@ -17,6 +20,14 @@ use crate::telegram::{self, EditTarget, Telegram};
 pub struct App {
     settings: Settings,
     telegram: Telegram,
+    orca: Option<Orca>,
+    /// Per-Telegram-chat queues so sends for one chat never overlap.
+    orca_queues: Mutex<HashMap<i64, Sender<OrcaJob>>>,
+}
+
+struct OrcaJob {
+    user_id: i64,
+    text: String,
 }
 
 /// Options for a blocking ask (free-text or inline-keyboard choices).
@@ -42,8 +53,13 @@ struct CommandCtx<'a> {
 }
 
 impl App {
-    pub fn new(settings: Settings, telegram: Telegram) -> Self {
-        Self { settings, telegram }
+    pub fn new(settings: Settings, telegram: Telegram, orca: Option<Orca>) -> Self {
+        Self {
+            settings,
+            telegram,
+            orca,
+            orca_queues: Mutex::new(HashMap::new()),
+        }
     }
 
     /// Long-poll Telegram. Takes `Arc<Self>` so slash/default commands can run on a
@@ -78,9 +94,12 @@ impl App {
 
     fn handle(self: &Arc<Self>, update: Update, state: &Arc<Shared>) -> Result<(), String> {
         match update.content {
-            UpdateContent::Message(message) => {
-                self.handle_message(*message, state, /* guest_query_id */ None)
-            }
+            UpdateContent::Message(message) => self.handle_message(
+                *message,
+                state,
+                /* guest_query_id */ None,
+                i64::from(update.update_id),
+            ),
             UpdateContent::GuestMessage(message) => {
                 if !self.settings.guest_mode {
                     return Ok(());
@@ -90,7 +109,7 @@ impl App {
                     log::info!("guest message without guest_query_id");
                     return Ok(());
                 }
-                self.handle_message(*message, state, guest_query_id)
+                self.handle_message(*message, state, guest_query_id, i64::from(update.update_id))
             }
             UpdateContent::CallbackQuery(callback) => self.handle_callback(*callback, state),
             _ => Ok(()),
@@ -102,6 +121,7 @@ impl App {
         message: Message,
         state: &Arc<Shared>,
         guest_query_id: Option<String>,
+        update_id: i64,
     ) -> Result<(), String> {
         let chat_id = message.chat.id;
         if !self.settings.allows_chat(chat_id) && !self.settings.chat_ids.contains(&chat_id) {
@@ -239,9 +259,79 @@ impl App {
                 },
                 state,
             );
+        } else if self.orca.is_some() {
+            self.route_orca(&message, text, uid, update_id, state);
         }
 
         Ok(())
+    }
+
+    /// Queue a free-form private message from an allowed user for the Orca bot.
+    fn route_orca(
+        self: &Arc<Self>,
+        message: &Message,
+        text: &str,
+        user_id: Option<i64>,
+        update_id: i64,
+        state: &Arc<Shared>,
+    ) {
+        // Fail closed: private chats only, explicit allowed user, never guest queries.
+        let Some(user_id) = user_id else { return };
+        if message.chat.type_field != ChatType::Private
+            || !self.settings.allowed_user_ids.contains(&user_id)
+        {
+            log::info!(
+                "orca: ignored non-private message chat_id={}",
+                message.chat.id
+            );
+            return;
+        }
+        match state.claim_orca_update(update_id) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(err) => {
+                log::error!("orca: {err}");
+                return;
+            }
+        }
+        let chat_id = message.chat.id;
+        let job = OrcaJob {
+            user_id,
+            text: text.to_string(),
+        };
+        let mut queues = self.orca_queues.lock().expect("orca_queues lock");
+        let tx = queues.entry(chat_id).or_insert_with(|| {
+            let (tx, rx) = mpsc::channel::<OrcaJob>();
+            let app = Arc::clone(self);
+            let state = Arc::clone(state);
+            thread::spawn(move || {
+                for job in rx {
+                    app.run_orca_job(chat_id, job, &state);
+                }
+            });
+            tx
+        });
+        let _ = tx.send(job);
+    }
+
+    fn run_orca_job(&self, chat_id: i64, job: OrcaJob, state: &Shared) {
+        let Some(orca) = &self.orca else { return };
+        let mapped = state.orca_chat(chat_id);
+        match orca.handoff(chat_id, job.user_id, &job.text, mapped.as_deref()) {
+            Ok(orca_chat) => {
+                log::info!("orca: handed off chat_id={chat_id} orca_chat={orca_chat}");
+                if mapped.as_deref() != Some(orca_chat.as_str()) {
+                    if let Err(err) = state.set_orca_chat(chat_id, &orca_chat) {
+                        log::error!("orca: {err}");
+                    }
+                }
+            }
+            Err(err) => {
+                log::error!("orca: handoff failed chat_id={chat_id}: {err}");
+                let reply = format!("❌ Could not reach Orca: {}", sanitize_command_error(&err));
+                self.deliver_text(chat_id, None, &reply, state);
+            }
+        }
     }
 
     fn handle_callback(

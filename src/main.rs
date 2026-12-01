@@ -1,5 +1,6 @@
 mod commands;
 mod ipc;
+mod orca;
 mod proc;
 mod service;
 mod settings;
@@ -262,7 +263,11 @@ fn run_daemon(instance: Option<String>) -> Result<(), String> {
     let state_dir = env_var("STATE_DIRECTORY")?;
     let state = Shared::load(Path::new(&state_dir))?;
     let socket = socket_path(Some(&instance), /* prefer_state_directory */ true)?;
-    let app = Arc::new(App::new(settings, Telegram::new(token)));
+    let orca = match &settings.orca {
+        Some(cfg) => Some(orca::Orca::new(cfg, &instance)?),
+        None => None,
+    };
+    let app = Arc::new(App::new(settings, Telegram::new(token), orca));
 
     let app_ipc = Arc::clone(&app);
     let state_ipc = Arc::clone(&state);

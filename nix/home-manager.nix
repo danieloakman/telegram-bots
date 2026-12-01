@@ -150,6 +150,17 @@ let
         default = 30;
         description = "Kill the handoff send after this many seconds.";
       };
+      ack = lib.mkOption {
+        type = lib.types.enum [
+          "none"
+          "typing"
+        ];
+        default = "none";
+        description = ''
+          Immediate acknowledgement when a message is queued for Orca:
+          "typing" sends a Telegram typing indicator (best effort).
+        '';
+      };
     };
   };
 
@@ -244,6 +255,7 @@ let
       if inst.orca != null then {
         bot = inst.orca.bot;
         timeoutSec = inst.orca.timeoutSec;
+        ack = inst.orca.ack;
         cli = if inst.orca.package != null then lib.getExe inst.orca.package else null;
       } else null;
     commands = lib.mapAttrs (_: cmd: {

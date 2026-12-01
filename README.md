@@ -163,6 +163,7 @@ services.telegram-bots.instances.brown-fam = {
     bot = "BrownFam";
     # package = pkgs.orca;    # optional; default: `orca` on PATH
     # timeoutSec = 30;        # per Orca CLI call
+    # ack = "typing";         # "none" (default) | "typing"
   };
 };
 ```
@@ -190,6 +191,12 @@ services.telegram-bots.instances.brown-fam = {
   resolves to an absolute path too. Message text is never logged.
   `timeoutSec` applies to each Orca CLI call (the send, and each chat lookup).
 
+`orca.ack = "typing"` makes the daemon send a Telegram typing indicator as soon
+as an accepted private message is queued for Orca (before the handoff). Best
+effort: failures are logged at warn and never affect the handoff. Default
+`"none"`. The CLI equivalent is `telegram-bots typing [--chat-id <id>]` (via
+the daemon socket, like `notify`); the indicator lasts about 5 seconds.
+
 #### Agent skill
 
 `telegram-bots skill` prints the `telegram-msg` SKILL.md (source:
@@ -199,7 +206,8 @@ reply with `telegram-bots --instance <instance> notify --chat-id <chat_id>`. It
 also covers confirm/undo flows: `ask --choice yes=Confirm --choice no=Cancel`
 (blocks until pressed or `--timeout`; prints the choice id, exits non-zero on
 timeout; only `allowedUserIds` can press) and a short-timeout `undo`/`ok` ask
-after a change.
+after a change. Long tasks use `post` for a status
+message that is later edited (`post --edit-message-id <id>`) into the result.
 
 The flake exposes the rendered file (built by running the binary's `skill`
 command) as `packages.<system>.telegram-msg-skill`. With home-manager:

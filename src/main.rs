@@ -79,6 +79,12 @@ enum Command {
         buttons: Vec<Button>,
         text: Option<String>,
     },
+    /// Show the "typing..." indicator in a chat (about 5 seconds).
+    Typing {
+        /// Destination chat (default: TELEGRAM_BOTS_CHAT_ID, else settings chatIds[0]).
+        #[arg(long, env = "TELEGRAM_BOTS_CHAT_ID")]
+        chat_id: Option<i64>,
+    },
     /// Check the daemon control socket.
     Ping,
     /// Print the `telegram-msg` agent skill (SKILL.md) to stdout.
@@ -205,6 +211,14 @@ fn run() -> Result<(), String> {
                 println!("{message_id}");
             }
             Ok(())
+        }
+        Command::Typing { chat_id } => {
+            let response = raw_call(instance.as_deref(), Request::Typing { chat_id })?;
+            if response.ok {
+                Ok(())
+            } else {
+                Err(response.error.unwrap_or_else(|| "typing failed".into()))
+            }
         }
         Command::Ping => client_call(instance.as_deref(), Request::Ping),
         Command::Skill => {

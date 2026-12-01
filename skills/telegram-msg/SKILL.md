@@ -21,19 +21,34 @@ Nothing is delivered automatically. Reply with:
 telegram-bots --instance <instance> notify --chat-id <chat_id> "<reply>"
 ```
 
-The reply may be piped on stdin instead of passed as an argument (`printf '%s' "<reply>" | telegram-bots --instance <instance> notify --chat-id <chat_id>`).
+The reply may instead be piped on stdin.
 
 - Always send a reply, even to say you cannot help.
 - Keep it short, plain text.
 - One reply per message, unless you are asked a question.
 - If the notify command fails, say so in your final answer.
 
+## Status messages
+
+If a task may take more than a few seconds, first post a status (prints its message id):
+
+```sh
+telegram-bots --instance <instance> post --chat-id <chat_id> "Working on it..."
+```
+
+When done, edit it into the result instead of sending a second message:
+
+```sh
+telegram-bots --instance <instance> post --chat-id <chat_id> --edit-message-id <id> "<final answer>"
+```
+
+For short tasks just use `notify`.
+
 ## Confirm with buttons
 
 `ask` posts the question with buttons and blocks until a button is pressed or `--timeout` (seconds) passes. It prints the pressed choice id on stdout; on timeout it exits non-zero with `ask timed out`. Only allowed users can press; the message then becomes `Chose: <label>` with the buttons removed.
 
 Before a risky change:
-
 ```sh
 telegram-bots --instance <instance> ask --chat-id <chat_id> --timeout 600 --choice yes=Confirm --choice no=Cancel "<clear question>"
 ```

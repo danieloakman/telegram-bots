@@ -49,6 +49,11 @@ pub enum Request {
         #[serde(default)]
         edit_message_id: Option<i32>,
     },
+    /// Show the typing indicator in a chat.
+    Typing {
+        #[serde(default)]
+        chat_id: Option<i64>,
+    },
     Ping,
 }
 
@@ -170,6 +175,16 @@ fn handle_client(stream: UnixStream, app: &App, state: &Shared) -> Result<(), St
             message_id: None,
             ask_id: None,
             answer: None,
+        },
+        Request::Typing { chat_id } => match app.typing(chat_id) {
+            Ok(()) => Response {
+                ok: true,
+                error: None,
+                message_id: None,
+                ask_id: None,
+                answer: None,
+            },
+            Err(err) => Response::err(err),
         },
         Request::Notify {
             text,
@@ -296,6 +311,16 @@ mod tests {
             serde_json::from_str(r#"{"cmd":"send","text":"hi","role":"agent"}"#).unwrap();
         match parsed {
             Request::Notify { text, .. } => assert_eq!(text, "hi"),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn request_typing_round_trip() {
+        let json = serde_json::to_string(&Request::Typing { chat_id: Some(7) }).unwrap();
+        assert!(json.contains(r#""cmd":"typing""#));
+        match serde_json::from_str::<Request>(r#"{"cmd":"typing"}"#).unwrap() {
+            Request::Typing { chat_id } => assert_eq!(chat_id, None),
             other => panic!("unexpected {other:?}"),
         }
     }

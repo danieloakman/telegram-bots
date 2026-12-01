@@ -6,9 +6,11 @@ use frankenstein::inline_mode::{
 };
 use frankenstein::methods::{
     AnswerCallbackQueryParams, AnswerGuestQueryParams, EditMessageTextParams, GetUpdatesParams,
-    SendMessageParams,
+    SendChatActionParams, SendMessageParams,
 };
-use frankenstein::types::{AllowedUpdate, InlineKeyboardButton, InlineKeyboardMarkup, ReplyMarkup};
+use frankenstein::types::{
+    AllowedUpdate, ChatAction, InlineKeyboardButton, InlineKeyboardMarkup, ReplyMarkup,
+};
 use frankenstein::updates::Update;
 use frankenstein::TelegramApi;
 
@@ -74,6 +76,18 @@ impl Telegram {
         self.bot
             .send_message(&params)
             .map(|response| response.result.message_id)
+            .map_err(|err| err.to_string())
+    }
+
+    /// Show the "typing..." indicator in a chat (lasts about 5 seconds).
+    pub fn typing(&self, chat_id: i64) -> Result<(), String> {
+        let params = SendChatActionParams::builder()
+            .chat_id(chat_id)
+            .action(ChatAction::Typing)
+            .build();
+        self.bot
+            .send_chat_action(&params)
+            .map(|_| ())
             .map_err(|err| err.to_string())
     }
 

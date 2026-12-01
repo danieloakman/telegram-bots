@@ -13,7 +13,7 @@ use crate::commands;
 use crate::ipc::{AskChoice, Button};
 use crate::orca::{Notice, Orca};
 use crate::proc::{self, ProcOutput};
-use crate::settings::{RunnableCommand, Settings};
+use crate::settings::{OrcaAck, RunnableCommand, Settings};
 use crate::state::{PendingAsk, Shared};
 use crate::telegram::{self, EditTarget, Telegram};
 
@@ -319,6 +319,16 @@ impl App {
                 return;
             }
         }
+        if self
+            .settings
+            .orca
+            .as_ref()
+            .is_some_and(|o| o.ack == OrcaAck::Typing)
+        {
+            if let Err(err) = self.telegram.typing(chat_id) {
+                log::warn!("orca: typing ack failed chat_id={chat_id}: {err}");
+            }
+        }
         let job = OrcaJob {
             user_id,
             text: text.to_string(),
@@ -551,6 +561,14 @@ impl App {
             None => self.primary_chat()?,
         };
         self.telegram.send(chat_id, &body, None)
+    }
+
+    pub fn typing(&self, chat_id: Option<i64>) -> Result<(), String> {
+        let chat_id = match chat_id {
+            Some(id) => id,
+            None => self.primary_chat()?,
+        };
+        self.telegram.typing(chat_id)
     }
 
     /// Send or edit a plain message with callback-data buttons; returns its message id.

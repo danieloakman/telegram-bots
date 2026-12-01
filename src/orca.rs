@@ -256,10 +256,21 @@ pub mod tests {
     pub fn fake_cli(dir: &Path, send_out: &str, chats: &str) -> String {
         fs::write(dir.join("send.json"), send_out).unwrap();
         fs::write(dir.join("chats.json"), chats).unwrap();
-        let path = dir.join("orca");
-        let script = format!(
-            r#"#!/bin/sh
-D='{d}'
+        let link = dir.join("orca");
+        let _ = fs::remove_file(&link);
+        std::os::unix::fs::symlink(shared_script(), &link).unwrap();
+        link.display().to_string()
+    }
+
+    /// Script written once per test process (writing an executable per test races with
+    /// forks in parallel tests and can fail with ETXTBSY). It finds its data dir via `$0`.
+    fn shared_script() -> &'static Path {
+        static SCRIPT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        SCRIPT.get_or_init(|| {
+            let dir = temp_dir("script");
+            let path = dir.join("fake-orca");
+            let script = r#"#!/bin/sh
+D=$(dirname "$0")
 echo "$@" >> "$D/calls"
 if [ "$1" = bot ]; then cat "$D/chats.json"; exit 0; fi
 cat > "$D/stdin"
@@ -268,12 +279,11 @@ if [ -f "$D/missing" ] && echo "$@" | grep -q -- "--chat $(cat "$D/missing") "; 
   echo "error: runtime_error: BrownFam has no chat $(cat "$D/missing"), so pick one" >&2; exit 1
 fi
 cat "$D/send.json"
-"#,
-            d = dir.display()
-        );
-        fs::write(&path, script).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-        path.display().to_string()
+"#;
+            fs::write(&path, script).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        })
     }
 
     pub fn orca(cli: String) -> Orca {

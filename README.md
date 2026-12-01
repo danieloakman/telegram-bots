@@ -181,10 +181,11 @@ services.telegram-bots.instances.brown-fam = {
   `telegram-bots --instance <instance> notify --chat-id <chat_id>`. Replies are
   bot-initiated; the daemon does not poll the Orca chat.
 - `orca-last-update` in the state dir dedupes by `update_id` across restarts
-  (at-most-once). If the Orca CLI is missing or fails, the error is logged and
+  (at-most-once). Forwarded messages and guest queries are ignored. If the Orca CLI is missing or fails, the error is logged and
   the user gets one short error message; there are no retries.
 - `TELEGRAM_BOTS_ORCA_CLI` (absolute path) overrides the CLI. Message text is
-  never logged.
+  never logged. `timeoutSec` applies to each Orca CLI call (the send and, for a new chat, the chat lookup).
+- A new Orca chat is linked by finding the single open chat on the bot titled `<sender>: Telegram <chat_id>` that is not linked to another Telegram chat; zero or several matches are not linked and the user gets an error. If a linked chat no longer exists in Orca (`has no chat`), the link is dropped and the message is resent once as a new chat.
 
 ## Develop
 

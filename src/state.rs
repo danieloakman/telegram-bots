@@ -62,6 +62,40 @@ pub struct Shared {
     consumed_guest_queries: Mutex<HashSet<String>>,
 }
 
+/// Write via a temp file in the same dir, fsync, then rename, so readers never see a torn file.
+fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let tmp = path.with_extension("tmp");
+    let mut file = fs::File::create(&tmp)?;
+    file.write_all(data)?;
+    file.sync_all()?;
+    fs::rename(&tmp, path)?;
+    if let Some(dir) = path.parent() {
+        if let Ok(dir) = fs::File::open(dir) {
+            let _ = dir.sync_all();
+        }
+    }
+    Ok(())
+}
+
+/// Load the Telegram→Orca chat map. A corrupt file is moved aside and the map starts empty.
+fn load_orca_chats(dir: &Path) -> HashMap<i64, String> {
+    let path = dir.join("orca-chats.json");
+    let Ok(text) = fs::read_to_string(&path) else {
+        return HashMap::new();
+    };
+    match serde_json::from_str(&text) {
+        Ok(map) => map,
+        Err(err) => {
+            log::warn!("orca-chats.json is corrupt ({err}); moving it to orca-chats.json.corrupt");
+            if let Err(err) = fs::rename(&path, dir.join("orca-chats.json.corrupt")) {
+                log::warn!("could not move corrupt orca-chats.json: {err}");
+            }
+            HashMap::new()
+        }
+    }
+}
+
 impl Shared {
     pub fn load(dir: &Path) -> Result<Arc<Self>, String> {
         fs::create_dir_all(dir).map_err(|err| format!("creating state dir: {err}"))?;
@@ -81,11 +115,7 @@ impl Shared {
         } else {
             None
         };
-        let orca_chats = match fs::read_to_string(dir.join("orca-chats.json")) {
-            Ok(text) => serde_json::from_str(&text)
-                .map_err(|err| format!("parsing orca-chats.json: {err}"))?,
-            Err(_) => HashMap::new(),
-        };
+        let orca_chats = load_orca_chats(dir);
         let orca_last_update = fs::read_to_string(dir.join("orca-last-update"))
             .ok()
             .and_then(|text| text.trim().parse::<i64>().ok());
@@ -124,8 +154,19 @@ impl Shared {
         let mut chats = self.orca_chats.lock().expect("orca_chats lock");
         chats.insert(telegram_chat, orca_chat.to_string());
         let json = serde_json::to_string(&*chats).map_err(|err| err.to_string())?;
-        fs::write(self.dir.join("orca-chats.json"), json)
+        write_atomic(&self.dir.join("orca-chats.json"), json.as_bytes())
             .map_err(|err| format!("writing orca-chats.json: {err}"))
+    }
+
+    /// Orca chats linked to Telegram chats other than `telegram_chat`.
+    pub fn orca_chats_except(&self, telegram_chat: i64) -> Vec<String> {
+        self.orca_chats
+            .lock()
+            .expect("orca_chats lock")
+            .iter()
+            .filter(|(chat, _)| **chat != telegram_chat)
+            .map(|(_, orca)| orca.clone())
+            .collect()
     }
 
     /// Records `update_id` as handled; false if it (or a later one) was already handled.
@@ -134,8 +175,11 @@ impl Shared {
         if last.is_some_and(|seen| update_id <= seen) {
             return Ok(false);
         }
-        fs::write(self.dir.join("orca-last-update"), update_id.to_string())
-            .map_err(|err| format!("writing orca-last-update: {err}"))?;
+        write_atomic(
+            &self.dir.join("orca-last-update"),
+            update_id.to_string().as_bytes(),
+        )
+        .map_err(|err| format!("writing orca-last-update: {err}"))?;
         *last = Some(update_id);
         Ok(true)
     }
@@ -319,6 +363,47 @@ mod tests {
         assert!(!reloaded.claim_orca_update(10).unwrap());
         assert!(reloaded.claim_orca_update(11).unwrap());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_orca_chats_is_moved_aside() {
+        let dir = temp_dir();
+        fs::write(dir.join("orca-chats.json"), "{\"5\": \"chat-a\"").unwrap();
+        let state = Shared::load(&dir).unwrap();
+        assert!(state.orca_chat(5).is_none());
+        assert!(dir.join("orca-chats.json.corrupt").exists());
+        assert!(!dir.join("orca-chats.json").exists());
+        state.set_orca_chat(5, "chat-b").unwrap();
+        assert_eq!(
+            Shared::load(&dir).unwrap().orca_chat(5).as_deref(),
+            Some("chat-b")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn orca_writes_leave_no_temp_files() {
+        let dir = temp_dir();
+        let state = Shared::load(&dir).unwrap();
+        state.set_orca_chat(1, "a").unwrap();
+        assert!(state.claim_orca_update(3).unwrap());
+        let names: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert!(names.iter().all(|n| !n.ends_with(".tmp")), "{names:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn orca_chat_kept_in_memory_when_save_fails() {
+        let dir = temp_dir();
+        let state = Shared::load(&dir).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(state.set_orca_chat(1, "a").is_err());
+        assert_eq!(state.orca_chat(1).as_deref(), Some("a"));
+        assert_eq!(state.orca_chats_except(2), vec!["a".to_string()]);
+        assert!(state.orca_chats_except(1).is_empty());
     }
 
     #[test]

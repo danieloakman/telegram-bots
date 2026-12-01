@@ -260,7 +260,7 @@ impl App {
                 state,
             );
         } else if self.orca.is_some() {
-            self.route_orca(&message, text, uid, update_id, state);
+            self.route_orca(&message, text, uid, guest.is_some(), update_id, state);
         }
 
         Ok(())
@@ -272,11 +272,23 @@ impl App {
         message: &Message,
         text: &str,
         user_id: Option<i64>,
+        guest: bool,
         update_id: i64,
         state: &Arc<Shared>,
     ) {
-        // Fail closed: private chats only, explicit allowed user, never guest queries.
+        // Fail closed: private chats, explicit allowed user, no guest queries, no forwards.
         let Some(user_id) = user_id else { return };
+        if guest {
+            log::debug!("orca: ignored guest message");
+            return;
+        }
+        if message.forward_origin.is_some() {
+            log::debug!(
+                "orca: ignored forwarded message chat_id={}",
+                message.chat.id
+            );
+            return;
+        }
         if message.chat.type_field != ChatType::Private
             || !self.settings.allowed_user_ids.contains(&user_id)
         {
@@ -317,12 +329,20 @@ impl App {
     fn run_orca_job(&self, chat_id: i64, job: OrcaJob, state: &Shared) {
         let Some(orca) = &self.orca else { return };
         let mapped = state.orca_chat(chat_id);
-        match orca.handoff(chat_id, job.user_id, &job.text, mapped.as_deref()) {
+        let taken = state.orca_chats_except(chat_id);
+        match orca.deliver(chat_id, job.user_id, &job.text, mapped.as_deref(), &taken) {
             Ok(orca_chat) => {
                 log::info!("orca: handed off chat_id={chat_id} orca_chat={orca_chat}");
                 if mapped.as_deref() != Some(orca_chat.as_str()) {
+                    // Kept in memory even if the save fails, so later messages reuse it.
                     if let Err(err) = state.set_orca_chat(chat_id, &orca_chat) {
                         log::error!("orca: {err}");
+                        self.deliver_text(
+                            chat_id,
+                            None,
+                            "⚠️ Sent to Orca, but could not save the chat link; a restart may start a new Orca chat.",
+                            state,
+                        );
                     }
                 }
             }
@@ -806,6 +826,92 @@ mod tests {
             r#","reply_to_message":{"message_id":1,"date":0,"chat":{"id":1,"type":"group"},"text":"Log both, or just one?"}"#,
         );
         assert_eq!(reply_text(&msg).as_deref(), Some("Log both, or just one?"));
+    }
+
+    fn orca_app(dir: &std::path::Path, state_dir: &std::path::Path) -> (Arc<App>, Arc<Shared>) {
+        let settings: Settings = serde_json::from_str(
+            r#"{"instance":"fam","chatIds":[1],"allowedUserIds":[42],"orca":{"bot":"BrownFam"}}"#,
+        )
+        .unwrap();
+        let chats = r#"{"ok":true,"result":{"chats":[{"id":"c-1","title":"o: Telegram 1","closed":false}]}}"#;
+        let cli = crate::orca::tests::fake_cli(dir, r#"{"ok":true}"#, chats);
+        let app = App::new(
+            settings,
+            Telegram::new("test-token"),
+            Some(crate::orca::tests::orca(cli)),
+        );
+        (Arc::new(app), Shared::load(state_dir).unwrap())
+    }
+
+    fn tg_message(chat_type: &str, extra: &str) -> Message {
+        serde_json::from_str(&format!(
+            r#"{{"message_id":2,"date":0,"chat":{{"id":1,"type":"{chat_type}"}},"text":"hi"{extra}}}"#
+        ))
+        .unwrap()
+    }
+
+    fn wait_for_sends(dir: &std::path::Path, n: usize) {
+        for _ in 0..200 {
+            let calls = std::fs::read_to_string(dir.join("calls")).unwrap_or_default();
+            if calls.lines().filter(|l| l.contains(" send ")).count() >= n {
+                return;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        panic!("timed out waiting for {n} orca sends");
+    }
+
+    fn send_count(dir: &std::path::Path) -> usize {
+        std::fs::read_to_string(dir.join("calls"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.contains("orchestration send"))
+            .count()
+    }
+
+    #[test]
+    fn route_orca_gating() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("tb-gate-{nanos}"));
+        let state_dir = dir.join("state");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (app, state) = orca_app(&dir, &state_dir);
+        let private = tg_message("private", "");
+        let forwarded = tg_message(
+            "private",
+            r#","forward_origin":{"type":"hidden_user","date":0,"sender_user_name":"x"}"#,
+        );
+        let group = tg_message("group", "");
+
+        // Rejected: group, forwarded, guest, non-allowed user, unknown user.
+        app.route_orca(&group, "hi", Some(42), false, 1, &state);
+        app.route_orca(&forwarded, "hi", Some(42), false, 2, &state);
+        app.route_orca(&private, "hi", Some(42), true, 3, &state);
+        app.route_orca(&private, "hi", Some(7), false, 4, &state);
+        app.route_orca(&private, "hi", None, false, 5, &state);
+        // Rejected updates must not consume their update ids.
+        for id in 1..=5 {
+            assert!(state.claim_orca_update(id).unwrap(), "update {id} claimed");
+        }
+        // Reset dedupe floor for the accepted cases.
+        let (app, state) = {
+            let sd = dir.join("state2");
+            orca_app(&dir, &sd)
+        };
+
+        // Accepted once, duplicate update_id dropped, later update still delivered.
+        app.route_orca(&private, "hi", Some(42), false, 10, &state);
+        app.route_orca(&private, "hi", Some(42), false, 10, &state);
+        app.route_orca(&private, "hi", Some(42), false, 11, &state);
+        wait_for_sends(&dir, 2);
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(send_count(&dir), 2);
+        // First send started a chat; mapping persisted for Telegram chat 1.
+        assert_eq!(state.orca_chat(1).as_deref(), Some("c-1"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

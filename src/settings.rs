@@ -135,6 +135,9 @@ impl Settings {
             if orca.timeout_sec == 0 {
                 return Err("orca.timeoutSec must be positive".into());
             }
+            if orca.cli.as_deref().is_some_and(|cli| !cli.starts_with('/')) {
+                return Err("orca.cli must be an absolute path".into());
+            }
             if settings.allowed_user_ids.is_empty() {
                 return Err("orca requires non-empty allowedUserIds".into());
             }
@@ -240,6 +243,16 @@ mod tests {
         assert_eq!(orca.bot, "BrownFam");
         assert_eq!(orca.timeout_sec, 30);
         assert!(orca.cli.is_none());
+    }
+
+    #[test]
+    fn load_rejects_relative_orca_cli() {
+        let path = temp_settings(
+            r#"{"instance":"fam","chatIds":[1],"allowedUserIds":[1],"orca":{"bot":"B","cli":"orca"}}"#,
+        );
+        let err = Settings::load(&path).unwrap_err();
+        let _ = fs::remove_file(&path);
+        assert!(err.contains("absolute"));
     }
 
     #[test]

@@ -42,16 +42,38 @@ impl Orca {
         format!("Telegram {chat_id}")
     }
 
-    /// Hand `text` to the Orca bot. `orca_chat` is the mapped chat, or `None` to start one.
-    /// Returns the Orca chat id the message landed in.
-    pub fn handoff(
+    /// Hand `text` to the Orca bot and return the Orca chat it landed in.
+    ///
+    /// `mapped` is the Orca chat already linked to this Telegram chat. If the send to it
+    /// fails because Orca no longer has that chat, retry once with `--chat new`; any other
+    /// error is returned as is. `taken` lists Orca chats linked to other Telegram chats.
+    pub fn deliver(
         &self,
         chat_id: i64,
         user_id: i64,
         text: &str,
-        orca_chat: Option<&str>,
+        mapped: Option<&str>,
+        taken: &[String],
     ) -> Result<String, String> {
-        let subject = Self::subject(chat_id);
+        if let Some(id) = mapped {
+            match self.send(chat_id, user_id, text, id) {
+                Ok(_) => return Ok(id.to_string()),
+                Err(err) if is_missing_chat_error(&err) => {
+                    log::warn!(
+                        "orca: mapped chat for chat_id={chat_id} is gone, starting a new one"
+                    );
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        let out = self.send(chat_id, user_id, text, "new")?;
+        if let Some(id) = chat_id_from_send(&out) {
+            return Ok(id);
+        }
+        self.find_chat_by_title(&Self::subject(chat_id), taken)
+    }
+
+    fn send(&self, chat_id: i64, user_id: i64, text: &str, chat: &str) -> Result<String, String> {
         let body = build_body(&self.instance, chat_id, user_id, text);
         let mut cmd = Command::new(&self.cli);
         cmd.args([
@@ -64,30 +86,27 @@ impl Orca {
             "--type",
             "handoff",
             "--chat",
-            orca_chat.unwrap_or("new"),
+            chat,
             "--subject",
-            &subject,
+            &Self::subject(chat_id),
             "--json",
             "--body-file",
             "-",
         ]);
-        let out = proc::run_with_input(cmd, Some(body.into_bytes()), self.timeout)?;
-        if let Some(id) = orca_chat {
-            return Ok(id.to_string());
-        }
-        if let Some(id) = chat_id_from_send(&out.stdout) {
-            return Ok(id);
-        }
-        self.find_chat_by_title(&subject)
+        proc::run_with_input(cmd, Some(body.into_bytes()), self.timeout).map(|out| out.stdout)
     }
 
-    fn find_chat_by_title(&self, title: &str) -> Result<String, String> {
+    fn find_chat_by_title(&self, title: &str, taken: &[String]) -> Result<String, String> {
         let mut cmd = Command::new(&self.cli);
         cmd.args(["bot", "chats", "--bot", &self.bot, "--json"]);
         let out = proc::run(cmd, self.timeout)?;
-        chat_id_by_title(&out.stdout, title)
-            .ok_or_else(|| "sent, but could not determine the Orca chat id".into())
+        chat_id_by_title(&out.stdout, title, taken)
     }
+}
+
+/// Orca answers a send to a chat it does not list with `<bot> has no chat <id>, ...`.
+fn is_missing_chat_error(err: &str) -> bool {
+    err.contains("has no chat")
 }
 
 /// Message body for the Orca bot. Telegram text is untrusted and goes in a fenced block.
@@ -146,22 +165,48 @@ fn find_key(value: &Value, keys: &[&str]) -> Option<String> {
     }
 }
 
-/// Orca chat id from `orca orchestration send --json` output, if it reports one.
+// Observed CLI shapes (2026-12, sanitised):
+//
+// `orca orchestration send ... --json` on success carries no chat id:
+//   {"ok":true,"result":{"messageId":"msg_x","next":"..."}}
+// `orca bot chats --bot <name> --json`:
+//   {"id":"..","ok":true,"result":{"bot":"Pax","chats":[{"id":"<uuid>",
+//     "title":"<sender>: Telegram 7","lastActivityAt":1796153930975,
+//     "home":false,"self":false,"closed":false}, ..]}}
+// A `--chat new` handoff is titled `<sender>: <subject>`, e.g. "your owner's agent: Telegram 7".
+// Sending to an unknown chat fails with `<bot> has no chat <id>, so pick one ...` on stderr.
+
+/// Orca chat id from `orca orchestration send --json` output, if it reports one
+/// (the current CLI does not; this is checked first in case a later version does).
 pub fn chat_id_from_send(stdout: &str) -> Option<String> {
     let value: Value = serde_json::from_str(stdout).ok()?;
     find_key(&value, &["chatId", "chat_id"])
 }
 
-/// Most recently active open chat titled `title`, or `<sender>: <title>` (Orca prefixes
-/// the sender), in `orca bot chats --json` output.
-pub fn chat_id_by_title(stdout: &str, title: &str) -> Option<String> {
-    let value: Value = serde_json::from_str(stdout).ok()?;
-    let chats = value.pointer("/result/chats")?.as_array()?;
-    chats
-        .iter()
-        .filter(|c| title_matches(c["title"].as_str().unwrap_or(""), title) && c["closed"] != true)
-        .max_by_key(|c| c["lastActivityAt"].as_i64().unwrap_or(0))
-        .and_then(|c| c["id"].as_str().map(str::to_string))
+/// The one open chat titled `title` (or `<sender>: <title>`) that is not in `taken`.
+/// Fails closed on zero or several candidates rather than guessing.
+pub fn chat_id_by_title(stdout: &str, title: &str, taken: &[String]) -> Result<String, String> {
+    let value: Value = serde_json::from_str(stdout)
+        .map_err(|_| String::from("unexpected `orca bot chats` output"))?;
+    let chats = value
+        .pointer("/result/chats")
+        .and_then(Value::as_array)
+        .ok_or_else(|| String::from("unexpected `orca bot chats` output"))?;
+    let mut matches = chats.iter().filter(|c| {
+        title_matches(c["title"].as_str().unwrap_or(""), title)
+            && c["closed"] != true
+            && c["id"]
+                .as_str()
+                .is_some_and(|id| !taken.iter().any(|t| t == id))
+    });
+    match (matches.next(), matches.next()) {
+        (Some(chat), None) => chat["id"]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| "unexpected `orca bot chats` output".into()),
+        (None, _) => Err("sent, but found no Orca chat to link".into()),
+        (Some(_), Some(_)) => Err("sent, but several Orca chats match; not linking".into()),
+    }
 }
 
 fn title_matches(actual: &str, title: &str) -> bool {
@@ -169,11 +214,31 @@ fn title_matches(actual: &str, title: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
+
+    /// Real `send --json` output (ids sanitised).
+    const SEND_OK: &str =
+        r#"{"ok":true,"result":{"messageId":"msg_0000","next":"Bot has it now."}}"#;
+
+    fn chats_json(chats: &[(&str, &str, bool)]) -> String {
+        let rows: Vec<String> = chats
+            .iter()
+            .enumerate()
+            .map(|(n, (id, title, closed))| {
+                format!(
+                    r#"{{"id":"{id}","title":"{title}","lastActivityAt":{n},"lastAsked":"q","lastSaid":"a","home":false,"self":false,"closed":{closed}}}"#
+                )
+            })
+            .collect();
+        format!(
+            r#"{{"id":"req","ok":true,"result":{{"bot":"BrownFam","chats":[{}]}}}}"#,
+            rows.join(",")
+        )
+    }
 
     fn temp_dir(tag: &str) -> PathBuf {
         let nanos = std::time::SystemTime::now()
@@ -185,29 +250,33 @@ mod tests {
         dir
     }
 
-    /// Fake orca CLI: logs argv and stdin of `send`; `bot chats` returns canned chats.
-    fn fake_cli(dir: &std::path::Path, send_out: &str, fail: bool) -> String {
+    /// Fake orca CLI driven by files in `dir`: `send.json`, `chats.json`, optional `fail`
+    /// and `missing` (chat id that Orca does not know). Logs `calls` (one argv per line)
+    /// and the last send's `stdin`.
+    pub fn fake_cli(dir: &Path, send_out: &str, chats: &str) -> String {
+        fs::write(dir.join("send.json"), send_out).unwrap();
+        fs::write(dir.join("chats.json"), chats).unwrap();
         let path = dir.join("orca");
         let script = format!(
-            "#!/bin/sh\n\
-             if [ \"$1\" = bot ]; then\n\
-               echo '{{\"ok\":true,\"result\":{{\"chats\":[{{\"id\":\"old\",\"title\":\"Telegram 7\",\"lastActivityAt\":1}},{{\"id\":\"new1\",\"title\":\"owner agent: Telegram 7\",\"lastActivityAt\":2}},{{\"id\":\"other\",\"title\":\"x\",\"lastActivityAt\":9}}]}}}}'\n\
-               exit 0\n\
-             fi\n\
-             printf '%s\\n' \"$@\" > '{d}/argv'\n\
-             cat > '{d}/stdin'\n\
-             if [ {fail} = 1 ]; then echo 'boom' >&2; exit 3; fi\n\
-             echo '{out}'\n",
-            d = dir.display(),
-            fail = fail as u8,
-            out = send_out,
+            r#"#!/bin/sh
+D='{d}'
+echo "$@" >> "$D/calls"
+if [ "$1" = bot ]; then cat "$D/chats.json"; exit 0; fi
+cat > "$D/stdin"
+if [ -f "$D/fail" ]; then echo boom >&2; exit 3; fi
+if [ -f "$D/missing" ] && echo "$@" | grep -q -- "--chat $(cat "$D/missing") "; then
+  echo "error: runtime_error: BrownFam has no chat $(cat "$D/missing"), so pick one" >&2; exit 1
+fi
+cat "$D/send.json"
+"#,
+            d = dir.display()
         );
         fs::write(&path, script).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         path.display().to_string()
     }
 
-    fn orca(cli: String) -> Orca {
+    pub fn orca(cli: String) -> Orca {
         Orca {
             cli,
             bot: "BrownFam".into(),
@@ -216,37 +285,28 @@ mod tests {
         }
     }
 
+    fn calls(dir: &Path) -> Vec<String> {
+        fs::read_to_string(dir.join("calls"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn one_chat() -> String {
+        chats_json(&[("c-new", "owner agent: Telegram 7", false)])
+    }
+
     #[test]
-    fn handoff_new_chat_uses_argv_stdin_and_reported_id() {
+    fn deliver_new_chat_uses_argv_stdin_and_title_lookup() {
         let dir = temp_dir("new");
-        let o = orca(fake_cli(
-            &dir,
-            r#"{"ok":true,"result":{"chatId":"c-9"}}"#,
-            false,
-        ));
-        let id = o.handoff(7, 42, "hello `x`", None).unwrap();
-        assert_eq!(id, "c-9");
-        let argv = fs::read_to_string(dir.join("argv")).unwrap();
-        let argv: Vec<&str> = argv.lines().collect();
+        let o = orca(fake_cli(&dir, SEND_OK, &one_chat()));
+        let id = o.deliver(7, 42, "hello `x`", None, &[]).unwrap();
+        assert_eq!(id, "c-new");
         assert_eq!(
-            argv,
-            [
-                "orchestration",
-                "send",
-                "--from",
-                "telegram-bridge:fam",
-                "--to",
-                "bot:BrownFam",
-                "--type",
-                "handoff",
-                "--chat",
-                "new",
-                "--subject",
-                "Telegram 7",
-                "--json",
-                "--body-file",
-                "-"
-            ]
+            calls(&dir)[0],
+            "orchestration send --from telegram-bridge:fam --to bot:BrownFam --type handoff \
+             --chat new --subject Telegram 7 --json --body-file -"
         );
         let stdin = fs::read_to_string(dir.join("stdin")).unwrap();
         assert!(stdin.contains("hello `x`"));
@@ -256,35 +316,106 @@ mod tests {
     }
 
     #[test]
-    fn handoff_falls_back_to_title_lookup() {
-        let dir = temp_dir("title");
-        let o = orca(fake_cli(&dir, r#"{"ok":true}"#, false));
-        assert_eq!(o.handoff(7, 1, "hi", None).unwrap(), "new1");
+    fn deliver_prefers_chat_id_from_send_output() {
+        let dir = temp_dir("sendid");
+        let o = orca(fake_cli(
+            &dir,
+            r#"{"ok":true,"result":{"chatId":"c-9"}}"#,
+            &one_chat(),
+        ));
+        assert_eq!(o.deliver(7, 1, "hi", None, &[]).unwrap(), "c-9");
+        assert_eq!(calls(&dir).len(), 1, "no chat lookup needed");
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn handoff_mapped_chat_passes_id() {
+    fn deliver_mapped_chat_passes_id_without_lookup() {
         let dir = temp_dir("mapped");
-        let o = orca(fake_cli(&dir, "{}", false));
-        assert_eq!(o.handoff(7, 1, "hi", Some("c-1")).unwrap(), "c-1");
-        let argv = fs::read_to_string(dir.join("argv")).unwrap();
-        assert!(argv.contains("--chat\nc-1\n"));
+        let o = orca(fake_cli(&dir, SEND_OK, &one_chat()));
+        assert_eq!(o.deliver(7, 1, "hi", Some("c-1"), &[]).unwrap(), "c-1");
+        let calls = calls(&dir);
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].contains("--chat c-1 "));
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn handoff_reports_cli_failure() {
+    fn deliver_retries_once_with_new_chat_when_mapping_is_stale() {
+        let dir = temp_dir("stale");
+        let o = orca(fake_cli(&dir, SEND_OK, &one_chat()));
+        fs::write(dir.join("missing"), "c-old").unwrap();
+        assert_eq!(o.deliver(7, 1, "hi", Some("c-old"), &[]).unwrap(), "c-new");
+        let calls = calls(&dir);
+        assert!(calls[0].contains("--chat c-old "));
+        assert!(calls[1].contains("--chat new "));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deliver_does_not_retry_other_errors() {
         let dir = temp_dir("fail");
-        let o = orca(fake_cli(&dir, "{}", true));
-        assert_eq!(o.handoff(7, 1, "hi", None).unwrap_err(), "boom");
+        let o = orca(fake_cli(&dir, SEND_OK, &one_chat()));
+        fs::write(dir.join("fail"), "").unwrap();
+        assert_eq!(o.deliver(7, 1, "hi", Some("c-1"), &[]).unwrap_err(), "boom");
+        assert_eq!(calls(&dir).len(), 1);
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn handoff_reports_missing_cli() {
+    fn deliver_reports_missing_cli() {
         let o = orca("/nonexistent/orca".into());
-        assert!(o.handoff(7, 1, "hi", None).is_err());
+        assert!(o.deliver(7, 1, "hi", None, &[]).is_err());
+    }
+
+    #[test]
+    fn resolve_skips_closed_chats() {
+        let json = chats_json(&[
+            ("c-closed", "owner agent: Telegram 7", true),
+            ("c-open", "owner agent: Telegram 7", false),
+        ]);
+        assert_eq!(
+            chat_id_by_title(&json, "Telegram 7", &[]).unwrap(),
+            "c-open"
+        );
+    }
+
+    #[test]
+    fn resolve_fails_closed_on_multiple_matches() {
+        let json = chats_json(&[
+            ("a", "owner agent: Telegram 7", false),
+            ("b", "other: Telegram 7", false),
+        ]);
+        let err = chat_id_by_title(&json, "Telegram 7", &[]).unwrap_err();
+        assert!(err.contains("several"));
+    }
+
+    #[test]
+    fn resolve_fails_closed_on_no_match_and_ignores_other_ids() {
+        let json = chats_json(&[
+            ("a", "owner agent: Telegram 71", false),
+            ("b", "Telegram 7 notes", false),
+        ]);
+        assert!(chat_id_by_title(&json, "Telegram 7", &[]).is_err());
+    }
+
+    #[test]
+    fn resolve_never_reuses_chat_mapped_to_another_telegram_chat() {
+        let json = chats_json(&[
+            ("a", "owner agent: Telegram 7", false),
+            ("b", "owner agent: Telegram 7", false),
+        ]);
+        assert_eq!(
+            chat_id_by_title(&json, "Telegram 7", &["a".to_string()]).unwrap(),
+            "b"
+        );
+        let only = chats_json(&[("a", "owner agent: Telegram 7", false)]);
+        assert!(chat_id_by_title(&only, "Telegram 7", &["a".to_string()]).is_err());
+    }
+
+    #[test]
+    fn resolve_rejects_garbage_output() {
+        assert!(chat_id_by_title("not json", "Telegram 7", &[]).is_err());
+        assert!(chat_id_by_title(r#"{"ok":true}"#, "Telegram 7", &[]).is_err());
     }
 
     #[test]

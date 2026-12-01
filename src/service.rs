@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use crate::commands;
 use crate::ipc::{AskChoice, Button};
-use crate::orca::Orca;
+use crate::orca::{Notice, Orca};
 use crate::proc::{self, ProcOutput};
 use crate::settings::{RunnableCommand, Settings};
 use crate::state::{PendingAsk, Shared};
@@ -298,15 +298,27 @@ impl App {
             );
             return;
         }
+        let chat_id = message.chat.id;
+        // Without a stored update_id high-water mark, duplicates cannot be detected, so skip
+        // anything sent before this daemon started rather than re-deliver old updates.
+        if !state.orca_dedupe_known() && state.predates_start(message.date) {
+            log::info!("orca: skipped message older than daemon start chat_id={chat_id}");
+            return;
+        }
         match state.claim_orca_update(update_id) {
             Ok(true) => {}
             Ok(false) => return,
             Err(err) => {
                 log::error!("orca: {err}");
+                self.deliver_text(
+                    chat_id,
+                    None,
+                    "❌ Orca route could not record this message (state dir not writable); not sent.",
+                    state,
+                );
                 return;
             }
         }
-        let chat_id = message.chat.id;
         let job = OrcaJob {
             user_id,
             text: text.to_string(),
@@ -328,23 +340,17 @@ impl App {
 
     fn run_orca_job(&self, chat_id: i64, job: OrcaJob, state: &Shared) {
         let Some(orca) = &self.orca else { return };
-        let mapped = state.orca_chat(chat_id);
-        let taken = state.orca_chats_except(chat_id);
-        match orca.deliver(chat_id, job.user_id, &job.text, mapped.as_deref(), &taken) {
-            Ok(orca_chat) => {
-                log::info!("orca: handed off chat_id={chat_id} orca_chat={orca_chat}");
-                if mapped.as_deref() != Some(orca_chat.as_str()) {
-                    // Kept in memory even if the save fails, so later messages reuse it.
-                    if let Err(err) = state.set_orca_chat(chat_id, &orca_chat) {
-                        log::error!("orca: {err}");
-                        self.deliver_text(
-                            chat_id,
-                            None,
-                            "⚠️ Sent to Orca, but could not save the chat link; a restart may start a new Orca chat.",
-                            state,
-                        );
+        match orca.deliver(state, chat_id, job.user_id, &job.text) {
+            Ok(Notice::None) => log::info!("orca: handed off chat_id={chat_id}"),
+            Ok(notice) => {
+                log::warn!("orca: handed off chat_id={chat_id} with {notice:?}");
+                let text = match notice {
+                    Notice::NotLinked => {
+                        "⚠️ Sent to Orca, but its chat could not be found yet. The next message will retry linking it."
                     }
-                }
+                    _ => "⚠️ Sent to Orca, but the chat link could not be saved. Check the state dir.",
+                };
+                self.deliver_text(chat_id, None, text, state);
             }
             Err(err) => {
                 log::error!("orca: handoff failed chat_id={chat_id}: {err}");
@@ -833,8 +839,11 @@ mod tests {
             r#"{"instance":"fam","chatIds":[1],"allowedUserIds":[42],"orca":{"bot":"BrownFam"}}"#,
         )
         .unwrap();
-        let chats = r#"{"ok":true,"result":{"chats":[{"id":"c-1","title":"o: Telegram 1","closed":false}]}}"#;
-        let cli = crate::orca::tests::fake_cli(dir, r#"{"ok":true}"#, chats);
+        let cli = crate::orca::tests::fake_cli(
+            dir,
+            r#"{"ok":true}"#,
+            &crate::orca::tests::chats_with_new(),
+        );
         let app = App::new(
             settings,
             Telegram::new("test-token"),
@@ -843,74 +852,97 @@ mod tests {
         (Arc::new(app), Shared::load(state_dir).unwrap())
     }
 
+    /// Message dated far in the future so it never predates daemon start.
     fn tg_message(chat_type: &str, extra: &str) -> Message {
+        tg_message_at(chat_type, extra, 4_102_444_800)
+    }
+
+    fn tg_message_at(chat_type: &str, extra: &str, date: u64) -> Message {
         serde_json::from_str(&format!(
-            r#"{{"message_id":2,"date":0,"chat":{{"id":1,"type":"{chat_type}"}},"text":"hi"{extra}}}"#
+            r#"{{"message_id":2,"date":{date},"chat":{{"id":1,"type":"{chat_type}"}},"text":"hi"{extra}}}"#
         ))
         .unwrap()
     }
 
-    fn wait_for_sends(dir: &std::path::Path, n: usize) {
-        for _ in 0..200 {
-            let calls = std::fs::read_to_string(dir.join("calls")).unwrap_or_default();
-            if calls.lines().filter(|l| l.contains(" send ")).count() >= n {
+    fn temp_case(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("tb-{tag}-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Wait (bounded) until the fake CLI has received the message whose text is `text`.
+    /// Jobs for one chat run in FIFO order, so every earlier job has been sent by then.
+    fn wait_for_text(dir: &std::path::Path, text: &str) {
+        for _ in 0..400 {
+            let stdin = std::fs::read_to_string(dir.join("stdin")).unwrap_or_default();
+            if stdin.contains(&format!("```text\n{text}\n```")) {
                 return;
             }
             thread::sleep(Duration::from_millis(25));
         }
-        panic!("timed out waiting for {n} orca sends");
+        panic!("timed out waiting for message {text:?} to reach the fake orca");
     }
 
     fn send_count(dir: &std::path::Path) -> usize {
         std::fs::read_to_string(dir.join("calls"))
             .unwrap_or_default()
             .lines()
-            .filter(|l| l.contains("orchestration send"))
+            .filter(|l| l.starts_with("orchestration send"))
             .count()
     }
 
     #[test]
-    fn route_orca_gating() {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("tb-gate-{nanos}"));
-        let state_dir = dir.join("state");
-        std::fs::create_dir_all(&dir).unwrap();
-        let (app, state) = orca_app(&dir, &state_dir);
+    fn route_orca_rejects_ungated_messages() {
+        let dir = temp_case("gate");
+        let (app, state) = orca_app(&dir, &dir.join("state"));
         let private = tg_message("private", "");
         let forwarded = tg_message(
             "private",
             r#","forward_origin":{"type":"hidden_user","date":0,"sender_user_name":"x"}"#,
         );
         let group = tg_message("group", "");
+        let old = tg_message_at("private", "", 0);
 
-        // Rejected: group, forwarded, guest, non-allowed user, unknown user.
-        app.route_orca(&group, "hi", Some(42), false, 1, &state);
-        app.route_orca(&forwarded, "hi", Some(42), false, 2, &state);
-        app.route_orca(&private, "hi", Some(42), true, 3, &state);
-        app.route_orca(&private, "hi", Some(7), false, 4, &state);
-        app.route_orca(&private, "hi", None, false, 5, &state);
-        // Rejected updates must not consume their update ids.
-        for id in 1..=5 {
-            assert!(state.claim_orca_update(id).unwrap(), "update {id} claimed");
-        }
-        // Reset dedupe floor for the accepted cases.
-        let (app, state) = {
-            let sd = dir.join("state2");
-            orca_app(&dir, &sd)
-        };
+        app.route_orca(&group, "group", Some(42), false, 1, &state);
+        app.route_orca(&forwarded, "forwarded", Some(42), false, 2, &state);
+        app.route_orca(&private, "guest", Some(42), true, 3, &state);
+        app.route_orca(&private, "stranger", Some(7), false, 4, &state);
+        app.route_orca(&private, "anonymous", None, false, 5, &state);
+        // Dedupe state unknown + message older than the daemon: skipped.
+        app.route_orca(&old, "old", Some(42), false, 6, &state);
+        // Sentinel: if any rejected message had been queued it would be sent before this one.
+        app.route_orca(&private, "sentinel", Some(42), false, 7, &state);
+        wait_for_text(&dir, "sentinel");
+        assert_eq!(send_count(&dir), 1, "only the sentinel is sent");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
-        // Accepted once, duplicate update_id dropped, later update still delivered.
-        app.route_orca(&private, "hi", Some(42), false, 10, &state);
-        app.route_orca(&private, "hi", Some(42), false, 10, &state);
-        app.route_orca(&private, "hi", Some(42), false, 11, &state);
-        wait_for_sends(&dir, 2);
-        thread::sleep(Duration::from_millis(200));
-        assert_eq!(send_count(&dir), 2);
-        // First send started a chat; mapping persisted for Telegram chat 1.
-        assert_eq!(state.orca_chat(1).as_deref(), Some("c-1"));
+    #[test]
+    fn route_orca_dedupes_update_ids_and_links_chat() {
+        let dir = temp_case("dedupe");
+        let (app, state) = orca_app(&dir, &dir.join("state"));
+        let private = tg_message("private", "");
+        app.route_orca(&private, "first", Some(42), false, 10, &state);
+        app.route_orca(&private, "dup", Some(42), false, 10, &state);
+        app.route_orca(&private, "older", Some(42), false, 9, &state);
+        app.route_orca(&private, "second", Some(42), false, 11, &state);
+        wait_for_text(&dir, "second");
+        assert_eq!(send_count(&dir), 2, "duplicate and older update dropped");
+        assert_eq!(state.orca_chat(1).as_deref(), Some("c-new"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn route_orca_skips_old_messages_only_when_dedupe_state_is_unknown() {
+        let dir = temp_case("known");
+        let state_dir = dir.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::write(state_dir.join("orca-last-update"), "5").unwrap();
+        let (app, state) = orca_app(&dir, &state_dir);
+        assert!(state.orca_dedupe_known());
+        let old = tg_message_at("private", "", 0);
+        app.route_orca(&old, "old-but-new-id", Some(42), false, 6, &state);
+        wait_for_text(&dir, "old-but-new-id");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

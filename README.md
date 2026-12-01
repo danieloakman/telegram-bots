@@ -162,7 +162,7 @@ services.telegram-bots.instances.brown-fam = {
   orca = {
     bot = "BrownFam";
     # package = pkgs.orca;    # optional; default: `orca` on PATH
-    # timeoutSec = 30;        # handoff send only
+    # timeoutSec = 30;        # per Orca CLI call
   };
 };
 ```
@@ -171,21 +171,53 @@ services.telegram-bots.instances.brown-fam = {
   startup check); mutually exclusive with `defaultCommand`/`callbackCommand`.
   Only **private** chats from allowed users are routed; groups are ignored.
 - Each message runs `orca orchestration send --from telegram-bridge:<instance>
-  --to bot:<bot> --type handoff --chat <id|new> --subject "Telegram <chat_id>"
-  --body-file -` (argv, no shell; body on stdin). One Orca chat per Telegram
-  chat; the mapping is stored in `orca-chats.json` in the state dir (delete an
-  entry to start a fresh Orca chat). Sends for one chat are queued, never
-  concurrent.
+  --to bot:<bot> --type handoff --chat <id|new> --subject "..." --body-file -`
+  (argv, no shell; body on stdin). One Orca chat per Telegram chat; the link is
+  stored in `orca-chats.json` in the state dir (delete an entry to start a fresh
+  Orca chat). Sends for one chat are queued, never concurrent.
 - The generated body holds the message (in a fenced, untrusted block), chat id,
   sender user id, and the reply command
   `telegram-bots --instance <instance> notify --chat-id <chat_id>`. Replies are
   bot-initiated; the daemon does not poll the Orca chat.
-- `orca-last-update` in the state dir dedupes by `update_id` across restarts
-  (at-most-once). Forwarded messages and guest queries are ignored. If the Orca CLI is missing or fails, the error is logged and
-  the user gets one short error message; there are no retries.
-- `TELEGRAM_BOTS_ORCA_CLI` (absolute path) overrides the CLI. Message text is
-  never logged. `timeoutSec` applies to each Orca CLI call (the send and, for a new chat, the chat lookup).
-- A new Orca chat is linked by finding the single open chat on the bot titled `<sender>: Telegram <chat_id>` that is not linked to another Telegram chat; zero or several matches are not linked and the user gets an error. If a linked chat no longer exists in Orca (`has no chat`), the link is dropped and the message is resent once as a new chat.
+- `TELEGRAM_BOTS_ORCA_CLI` (absolute path) overrides the CLI; `orca.package`
+  resolves to an absolute path too. Message text is never logged.
+  `timeoutSec` applies to each Orca CLI call (the send, and each chat lookup).
+
+#### Linking a new Orca chat
+
+A new chat is created with subject `Telegram <chat_id> <nonce>` (random
+12-hex nonce). Orca titles it `<sender>: <subject>`, and the daemon links the
+open chat whose title carries that exact subject, so concurrent instances and
+earlier chats cannot be confused. The `send` output has no chat id, so the chat
+is found with `orca bot chats --bot <bot> --json` (it has no paging or limit;
+up to 3 lookups, 0.7s apart).
+
+The nonce is stored in `orca-pending.json` *before* sending. If the send
+times out, or the chat cannot be found afterwards, the nonce stays pending and
+the next message looks that chat up first and reuses it, so no duplicate chat
+is created. If the lookup works but finds no such chat, the earlier send never
+landed and a new chat is started.
+
+#### Failure states
+
+- Orca CLI missing, failing or timed out: logged, and the user gets one short
+  error. Nothing is retried, except that a send to a linked chat that Orca no
+  longer has (`has no chat`) drops the link and is resent once as a new chat.
+  A timed-out new-chat send may still have been delivered; the next message
+  resolves it as above.
+- Sent but chat not found yet: warning to the user; the next message retries.
+- Link or pending marker not saved: warning to the user; the in-memory link
+  still works until restart.
+- `orca-last-update` (update_id dedupe, at-most-once) cannot be written: the
+  message is not sent and the user gets an error. If it is missing or
+  unreadable at start, messages dated before the daemon started are skipped
+  instead of risking re-delivery; once a new id is recorded, normal dedupe
+  resumes.
+- A corrupt `orca-chats.json`/`orca-pending.json` is moved to
+  `<name>.corrupt-<nanos>` and treated as empty (existing Orca chats are then
+  not re-linked automatically). Any other read error (permissions, I/O) stops
+  the daemon at start.
+- Forwarded messages and guest queries are ignored.
 
 ## Develop
 

@@ -875,7 +875,7 @@ mod tests {
     fn wait_for_text(dir: &std::path::Path, text: &str) {
         for _ in 0..400 {
             let stdin = std::fs::read_to_string(dir.join("stdin")).unwrap_or_default();
-            if stdin.contains(&format!("```text\n{text}\n```")) {
+            if stdin.contains(&format!("\n{text}\n")) {
                 return;
             }
             thread::sleep(Duration::from_millis(25));

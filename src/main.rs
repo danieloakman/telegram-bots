@@ -81,7 +81,12 @@ enum Command {
     },
     /// Check the daemon control socket.
     Ping,
+    /// Print the `telegram-msg` agent skill (SKILL.md) to stdout.
+    Skill,
 }
+
+/// Agent skill describing how to read and answer Orca-routed Telegram messages.
+const SKILL_MD: &str = include_str!("../skills/telegram-msg/SKILL.md");
 
 fn parse_button(raw: &str) -> Result<Button, String> {
     let (label, data) = raw
@@ -202,6 +207,10 @@ fn run() -> Result<(), String> {
             Ok(())
         }
         Command::Ping => client_call(instance.as_deref(), Request::Ping),
+        Command::Skill => {
+            print!("{SKILL_MD}");
+            Ok(())
+        }
     }
 }
 

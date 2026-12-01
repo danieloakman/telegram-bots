@@ -25,9 +25,13 @@
           overlays = [ overlay ];
         };
         package = pkgs.telegram-bots;
+        telegram-msg-skill = pkgs.runCommand "telegram-msg-skill" { } ''
+          ${package}/bin/telegram-bots skill > $out
+        '';
       in
       {
         packages.default = package;
+        packages.telegram-msg-skill = telegram-msg-skill;
 
         apps.default = {
           type = "app";
@@ -35,6 +39,7 @@
         };
 
         checks.package = package;
+        checks.telegram-msg-skill = telegram-msg-skill;
 
         formatter = pkgs.nixfmt;
 

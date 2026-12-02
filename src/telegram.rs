@@ -79,6 +79,13 @@ impl Telegram {
             .map_err(|err| err.to_string())
     }
 
+    /// The bot's own id and username (getMe).
+    pub fn me(&self) -> Result<(u64, String), String> {
+        let user = self.bot.get_me().map_err(|err| err.to_string())?.result;
+        let username = user.username.ok_or("getMe returned no username")?;
+        Ok((user.id, username))
+    }
+
     /// Show the "typing..." indicator in a chat (lasts about 5 seconds).
     pub fn typing(&self, chat_id: i64) -> Result<(), String> {
         let params = SendChatActionParams::builder()

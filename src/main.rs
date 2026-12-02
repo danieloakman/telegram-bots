@@ -39,9 +39,9 @@ enum Command {
     Daemon,
     /// Fire-and-forget notice.
     Notify {
-        /// Role tag shown as [role] in the message.
-        #[arg(long, default_value = "agent")]
-        role: String,
+        /// Optional role tag shown as a `[role]` line before the message (none by default).
+        #[arg(long)]
+        role: Option<String>,
         /// Destination chat (default: TELEGRAM_BOTS_CHAT_ID, else settings chatIds[0]).
         #[arg(long, env = "TELEGRAM_BOTS_CHAT_ID")]
         chat_id: Option<i64>,
@@ -153,7 +153,7 @@ fn run() -> Result<(), String> {
                 instance.as_deref(),
                 Request::Notify {
                     text,
-                    role: Some(role),
+                    role,
                     chat_id,
                 },
             )

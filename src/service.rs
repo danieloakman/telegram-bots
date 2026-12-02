@@ -23,10 +23,13 @@ pub struct App {
     orca: Option<Orca>,
     /// Per-Telegram-chat queues so sends for one chat never overlap.
     orca_queues: Mutex<HashMap<i64, Sender<OrcaJob>>>,
+    /// The bot's own (id, username) from getMe, cached after the first success.
+    bot_identity: Mutex<Option<(u64, String)>>,
 }
 
 struct OrcaJob {
     user_id: i64,
+    group: bool,
     /// Header `action=` value (`None` for plain messages).
     action: Option<&'static str>,
     text: String,
@@ -61,6 +64,7 @@ impl App {
             telegram,
             orca,
             orca_queues: Mutex::new(HashMap::new()),
+            bot_identity: Mutex::new(None),
         }
     }
 
@@ -72,12 +76,27 @@ impl App {
             self.settings.instance,
             self.settings.guest_mode
         );
+        if self.orca.is_some() {
+            let _ = self.bot_identity();
+        }
         loop {
             if let Err(err) = self.poll_once(&state) {
                 log::error!("poll failed: {err}");
                 thread::sleep(Duration::from_secs(5));
             }
         }
+    }
+
+    /// The bot's (id, username), fetched once and cached; `None` if getMe failed.
+    fn bot_identity(&self) -> Option<(u64, String)> {
+        let mut cached = self.bot_identity.lock().expect("bot_identity lock");
+        if cached.is_none() {
+            match self.telegram.me() {
+                Ok(me) => *cached = Some(me),
+                Err(err) => log::warn!("orca: getMe failed: {err}"),
+            }
+        }
+        cached.clone()
     }
 
     fn poll_once(self: &Arc<Self>, state: &Arc<Shared>) -> Result<(), String> {
@@ -270,7 +289,8 @@ impl App {
         Ok(())
     }
 
-    /// Queue a free-form private message from an allowed user for the Orca bot.
+    /// Queue a free-form message from an allowed user for the Orca bot: private chats, or
+    /// group chats when the bot is addressed.
     fn route_orca(
         self: &Arc<Self>,
         message: &Message,
@@ -280,7 +300,7 @@ impl App {
         update_id: i64,
         state: &Arc<Shared>,
     ) {
-        // Fail closed: private chats, explicit allowed user, no guest queries, no forwards.
+        // Fail closed: private/group chats, explicit allowed sender, no guest queries, no forwards.
         let Some(user_id) = user_id else { return };
         if guest {
             log::debug!("orca: ignored guest message");
@@ -293,15 +313,45 @@ impl App {
             );
             return;
         }
-        if message.chat.type_field != ChatType::Private
-            || !self.settings.allowed_user_ids.contains(&user_id)
-        {
+        let group = match message.chat.type_field {
+            ChatType::Private => false,
+            ChatType::Group | ChatType::Supergroup => true,
+            _ => {
+                log::info!("orca: ignored unsupported chat chat_id={}", message.chat.id);
+                return;
+            }
+        };
+        if !self.settings.allowed_user_ids.contains(&user_id) {
             log::info!(
-                "orca: ignored non-private message chat_id={}",
+                "orca: ignored message from disallowed sender chat_id={}",
                 message.chat.id
             );
             return;
         }
+        // In groups only answer when addressed: @mention or a reply to one of the bot's messages.
+        let stripped;
+        let text = if group {
+            let Some((bot_id, username)) = self.bot_identity() else {
+                return;
+            };
+            let replies_to_bot = message
+                .reply_to_message
+                .as_ref()
+                .and_then(|m| m.from.as_ref())
+                .is_some_and(|u| u.id == bot_id);
+            let mentioned = strip_mention(text, &username);
+            if mentioned.is_none() && !replies_to_bot {
+                log::debug!("orca: ignored unaddressed group message");
+                return;
+            }
+            stripped = mentioned.unwrap_or_else(|| text.to_string());
+            if stripped.is_empty() {
+                return;
+            }
+            stripped.as_str()
+        } else {
+            text
+        };
         let chat_id = message.chat.id;
         // Without a stored update_id high-water mark, duplicates cannot be detected, so skip
         // anything sent before this daemon started rather than re-deliver old updates.
@@ -310,7 +360,7 @@ impl App {
             return;
         }
         if self.claim_orca(chat_id, update_id, state) {
-            self.queue_orca(chat_id, user_id, None, text, state);
+            self.queue_orca(chat_id, user_id, group, None, text, state);
         }
     }
 
@@ -336,6 +386,7 @@ impl App {
         self: &Arc<Self>,
         chat_id: i64,
         user_id: i64,
+        group: bool,
         action: Option<&'static str>,
         text: &str,
         state: &Arc<Shared>,
@@ -352,6 +403,7 @@ impl App {
         }
         let job = OrcaJob {
             user_id,
+            group,
             action,
             text: text.to_string(),
         };
@@ -372,7 +424,14 @@ impl App {
 
     fn run_orca_job(&self, chat_id: i64, job: OrcaJob, state: &Shared) {
         let Some(orca) = &self.orca else { return };
-        match orca.deliver(state, chat_id, job.user_id, job.action, &job.text) {
+        match orca.deliver(
+            state,
+            chat_id,
+            job.user_id,
+            job.group,
+            job.action,
+            &job.text,
+        ) {
             Ok(Notice::None) => log::info!("orca: handed off chat_id={chat_id}"),
             Ok(notice) => {
                 log::warn!("orca: handed off chat_id={chat_id} with {notice:?}");
@@ -485,8 +544,13 @@ impl App {
         let allowed = self.orca.is_some()
             && self.settings.allows_user(Some(callback.from.id))
             && self.settings.allowed_user_ids.contains(&user_id);
-        let Some(message) = message.filter(|m| allowed && m.chat.type_field == ChatType::Private)
-        else {
+        let Some(message) = message.filter(|m| {
+            allowed
+                && matches!(
+                    m.chat.type_field,
+                    ChatType::Private | ChatType::Group | ChatType::Supergroup
+                )
+        }) else {
             log::info!("orca: ignored button press from user_id={user_id}");
             let text = if allowed && message.is_none() {
                 "This message is too old for buttons."
@@ -552,7 +616,15 @@ impl App {
             log::warn!("failed to settle button message: {err}");
         }
         let text = format!("id={choice_id} label={label}");
-        self.queue_orca(chat_id, user_id, Some("button-pressed"), &text, state);
+        let group = message.chat.type_field != ChatType::Private;
+        self.queue_orca(
+            chat_id,
+            user_id,
+            group,
+            Some("button-pressed"),
+            &text,
+            state,
+        );
     }
 
     /// Hand a non-ask button press to `callbackCommand` (off the poll thread).
@@ -932,14 +1004,16 @@ fn format_message(
     ask_id: Option<&str>,
     has_choices: bool,
 ) -> String {
-    let role = role.unwrap_or("agent");
     match ask_id {
         // Choice asks: prompt only — buttons carry the action; no [role]/id chrome.
         Some(_) if has_choices => text.to_string(),
         Some(_) => {
             format!("{text}\n\nReply to this message, or `/a <answer>`.")
         }
-        None => format!("[{role}]\n{text}"),
+        None => match role {
+            Some(role) => format!("[{role}]\n{text}"),
+            None => text.to_string(),
+        },
     }
 }
 
@@ -961,6 +1035,40 @@ fn now_unix_secs() -> String {
         .map(|d| d.as_secs())
         .unwrap_or(0);
     format!("{secs}")
+}
+
+/// Text with every `@username` mention of the bot removed (case-insensitive, whole handle).
+/// `None` when the bot is not mentioned.
+fn strip_mention(text: &str, username: &str) -> Option<String> {
+    let handle = format!("@{}", username.to_ascii_lowercase());
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::new();
+    let mut last = 0;
+    let mut found = false;
+    for (start, _) in lower.match_indices(&handle) {
+        let end = start + handle.len();
+        let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        let boundary = lower[end..].chars().next().is_none_or(|c| !is_word(c))
+            && lower[..start]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !is_word(c));
+        if start < last || !boundary {
+            continue;
+        }
+        found = true;
+        out.push_str(&text[last..start]);
+        last = end;
+        // Avoid a double space where the mention sat between two spaces.
+        if out.ends_with(' ') && text[last..].starts_with(' ') {
+            last += 1;
+        }
+    }
+    if !found {
+        return None;
+    }
+    out.push_str(&text[last..]);
+    Some(out.trim().to_string())
 }
 
 #[cfg(test)]
@@ -988,8 +1096,8 @@ mod tests {
     }
 
     #[test]
-    fn format_message_default_role() {
-        assert_eq!(format_message(None, "hi", None, false), "[agent]\nhi");
+    fn format_message_without_role_has_no_prefix() {
+        assert_eq!(format_message(None, "hi", None, false), "hi");
     }
 
     fn message_json(extra: &str) -> Message {
@@ -1027,6 +1135,7 @@ mod tests {
             Telegram::new("test-token"),
             Some(crate::orca::tests::orca(cli)),
         );
+        *app.bot_identity.lock().unwrap() = Some((99, "BrownFamBot".to_string()));
         (Arc::new(app), Shared::load(state_dir).unwrap())
     }
 
@@ -1053,7 +1162,7 @@ mod tests {
     fn wait_for_text(dir: &std::path::Path, text: &str) {
         for _ in 0..400 {
             let stdin = std::fs::read_to_string(dir.join("stdin")).unwrap_or_default();
-            let body = crate::orca::build_body("fam", 1, 42, None, text);
+            let body = crate::orca::build_body("fam", 1, 42, false, None, text);
             if stdin.contains(&body) {
                 return;
             }
@@ -1079,7 +1188,7 @@ mod tests {
             "private",
             r#","forward_origin":{"type":"hidden_user","date":0,"sender_user_name":"x"}"#,
         );
-        let group = tg_message("group", "");
+        let group = tg_message("channel", "");
         let old = tg_message_at("private", "", 0);
 
         app.route_orca(&group, "group", Some(42), false, 1, &state);
@@ -1094,6 +1203,110 @@ mod tests {
         wait_for_text(&dir, "sentinel");
         assert_eq!(send_count(&dir), 1, "only the sentinel is sent");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn group_message(extra: &str) -> Message {
+        tg_message("supergroup", extra)
+    }
+
+    const BOT_REPLY: &str = r#","reply_to_message":{"message_id":1,"date":0,"chat":{"id":1,"type":"supergroup"},"from":{"id":99,"is_bot":true,"first_name":"b"}}"#;
+    const OTHER_REPLY: &str = r#","reply_to_message":{"message_id":1,"date":0,"chat":{"id":1,"type":"supergroup"},"from":{"id":5,"is_bot":false,"first_name":"o"}}"#;
+
+    #[test]
+    fn route_orca_group_answers_only_when_addressed_by_allowed_sender() {
+        let dir = temp_case("group");
+        let (app, state) = orca_app(&dir, &dir.join("state"));
+        // Ignored: unaddressed, other bot, reply to a human, non-allowed sender mentioning us.
+        app.route_orca(&group_message(""), "chatter", Some(42), false, 1, &state);
+        app.route_orca(
+            &group_message(""),
+            "hi @BrownFamBotX",
+            Some(42),
+            false,
+            2,
+            &state,
+        );
+        app.route_orca(
+            &group_message(OTHER_REPLY),
+            "reply human",
+            Some(42),
+            false,
+            3,
+            &state,
+        );
+        app.route_orca(
+            &group_message(""),
+            "@BrownFamBot hi",
+            Some(7),
+            false,
+            4,
+            &state,
+        );
+        app.route_orca(
+            &group_message(BOT_REPLY),
+            "reply bot nonallowed",
+            Some(7),
+            false,
+            5,
+            &state,
+        );
+        app.route_orca(
+            &group_message(""),
+            "@BrownFamBot",
+            Some(42),
+            false,
+            6,
+            &state,
+        );
+        // Handled: mention (stripped) and reply to the bot.
+        app.route_orca(
+            &group_message(""),
+            "hey @brownfambot what's up",
+            Some(42),
+            false,
+            7,
+            &state,
+        );
+        wait_for_stdin(&dir, "[telegram fam chat=1 user=42 group]\nhey what's up\n");
+        app.route_orca(
+            &group_message(BOT_REPLY),
+            "thanks",
+            Some(42),
+            false,
+            8,
+            &state,
+        );
+        wait_for_stdin(&dir, "[telegram fam chat=1 user=42 group]\nthanks\n");
+        assert_eq!(send_count(&dir), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn route_orca_private_header_unchanged_and_no_mention_needed() {
+        let dir = temp_case("privhdr");
+        let (app, state) = orca_app(&dir, &dir.join("state"));
+        app.route_orca(
+            &tg_message("private", ""),
+            "@BrownFamBot yo",
+            Some(42),
+            false,
+            1,
+            &state,
+        );
+        wait_for_stdin(&dir, "[telegram fam chat=1 user=42]\n@BrownFamBot yo\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strip_mention_variants() {
+        assert_eq!(strip_mention("@Bot hi", "bot").as_deref(), Some("hi"));
+        assert_eq!(
+            strip_mention("hi @bot, ok @BOT", "Bot").as_deref(),
+            Some("hi , ok")
+        );
+        assert_eq!(strip_mention("hi @bots", "bot"), None);
+        assert_eq!(strip_mention("mail a@bot.x", "bot"), None);
+        assert_eq!(strip_mention("hello", "bot"), None);
     }
 
     #[test]
@@ -1259,7 +1472,7 @@ mod tests {
         let (app, state) = orca_app(&dir, &dir.join("state"));
         app.handle_callback(press(7, "private", "o:yes"), &state, 1)
             .unwrap();
-        app.handle_callback(press(42, "group", "o:yes"), &state, 2)
+        app.handle_callback(press(7, "group", "o:yes"), &state, 2)
             .unwrap();
         app.handle_callback(press(42, "private", "o:yes"), &state, 3)
             .unwrap();
@@ -1268,8 +1481,27 @@ mod tests {
             .unwrap();
         let body = "[telegram fam chat=1 user=42 action=button-pressed]\nid=yes label=Confirm\n";
         wait_for_stdin(&dir, body);
-        assert_eq!(send_count(&dir), 1, "stranger, group and duplicate dropped");
+        assert_eq!(send_count(&dir), 1, "stranger and duplicate dropped");
         assert_eq!(state.orca_chat(1).as_deref(), Some("c-new"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn orca_group_button_press_carries_group_marker() {
+        let dir = temp_case("grouppress");
+        let (app, state) = orca_app(&dir, &dir.join("state"));
+        app.handle_callback(press(7, "supergroup", "o:yes"), &state, 1)
+            .unwrap();
+        app.handle_callback(press(42, "supergroup", "o:yes"), &state, 2)
+            .unwrap();
+        // Second allowed user pressing the same message: single use.
+        app.handle_callback(press(42, "supergroup", "o:yes"), &state, 3)
+            .unwrap();
+        wait_for_stdin(
+            &dir,
+            "[telegram fam chat=1 user=42 group action=button-pressed]\nid=yes label=Confirm\n",
+        );
+        assert_eq!(send_count(&dir), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

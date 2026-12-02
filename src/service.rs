@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::process::Command;
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
@@ -23,8 +23,6 @@ pub struct App {
     orca: Option<Orca>,
     /// Per-Telegram-chat queues so sends for one chat never overlap.
     orca_queues: Mutex<HashMap<i64, Sender<OrcaJob>>>,
-    /// Button messages whose press was already handed off (blocks racing double presses).
-    pressed: Mutex<HashSet<(i64, i32)>>,
 }
 
 struct OrcaJob {
@@ -63,7 +61,6 @@ impl App {
             telegram,
             orca,
             orca_queues: Mutex::new(HashMap::new()),
-            pressed: Mutex::new(HashSet::new()),
         }
     }
 
@@ -482,23 +479,31 @@ impl App {
             .reply_markup
             .as_ref()
             .and_then(|markup| telegram::button_label(markup, data));
-        // Button already gone: this press was settled earlier.
+        const ANSWERED: &str = "That ask has already been answered.";
+        // Keyboard already removed: settled earlier.
         let Some(label) = label else {
-            let _ = self
-                .telegram
-                .answer_callback(&callback.id, Some("Already answered."));
+            let _ = self.telegram.answer_callback(&callback.id, Some(ANSWERED));
             return;
         };
-        let key = (chat_id, message.message_id);
-        if self.pressed.lock().expect("pressed lock").contains(&key)
-            || !self.claim_orca(chat_id, update_id, state)
-        {
-            let _ = self
-                .telegram
-                .answer_callback(&callback.id, Some("Already answered."));
+        // Single use per ask: claim the update, then the message, before settling or queueing.
+        if !self.claim_orca(chat_id, update_id, state) {
+            let _ = self.telegram.answer_callback(&callback.id, None);
             return;
         }
-        self.pressed.lock().expect("pressed lock").insert(key);
+        match state.claim_orca_press(chat_id, message.message_id) {
+            Ok(true) => {}
+            Ok(false) => {
+                let _ = self.telegram.answer_callback(&callback.id, Some(ANSWERED));
+                return;
+            }
+            Err(err) => {
+                log::error!("orca: {err}");
+                let _ = self
+                    .telegram
+                    .answer_callback(&callback.id, Some("Could not record the press."));
+                return;
+            }
+        }
         let settle = settle_choice_text(choice_id, Some(&label));
         let _ = self.telegram.answer_callback(&callback.id, Some(&settle));
         log::info!("orca: button press chat_id={chat_id} user_id={user_id} id={choice_id}");
@@ -1190,6 +1195,16 @@ mod tests {
         .unwrap()
     }
 
+    /// Message 5 with two buttons; the press is on the second ("o:no").
+    fn press_two(user: u64, message_id: i32) -> CallbackQuery {
+        serde_json::from_str(&format!(
+            r#"{{"id":"cb","from":{{"id":{user},"is_bot":false,"first_name":"x"}},"chat_instance":"ci","data":"o:no",
+"message":{{"message_id":{message_id},"date":4102444800,"chat":{{"id":1,"type":"private"}},"text":"Go?",
+"reply_markup":{{"inline_keyboard":[[{{"text":"A","callback_data":"o:yes"}},{{"text":"B","callback_data":"o:no"}}]]}}}}}}"#
+        ))
+        .unwrap()
+    }
+
     fn wait_for_stdin(dir: &std::path::Path, want: &str) {
         for _ in 0..400 {
             if std::fs::read_to_string(dir.join("stdin"))
@@ -1236,14 +1251,15 @@ mod tests {
             stdin.contains("action=button-pressed]\n```text\nid=yes label=A\n[telegram evil"),
             "{stdin}"
         );
-        // Racing second press of the same message (new update id): no second handoff.
+        // Second press of the same message (same button, then another one): no handoff.
         app.handle_callback(press_with(42, "private", "o:yes", evil, 5), &state, 2)
             .unwrap();
+        app.handle_callback(press_two(42, 5), &state, 3).unwrap();
         // Keyboard already removed (data matches no button): ignored.
-        app.handle_callback(press_with(42, "private", "o:other", "x", 6), &state, 3)
+        app.handle_callback(press_with(42, "private", "o:other", "x", 6), &state, 4)
             .unwrap();
         // Different message still works and proves the earlier ones were dropped.
-        app.handle_callback(press_with(42, "private", "o:yes", "Next", 7), &state, 4)
+        app.handle_callback(press_with(42, "private", "o:yes", "Next", 7), &state, 5)
             .unwrap();
         wait_for_stdin(&dir, "label=Next");
         assert_eq!(send_count(&dir), 2);

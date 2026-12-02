@@ -57,6 +57,8 @@ pub struct Shared {
     started_at: u64,
     /// Highest update_id already handed to the Orca route (persisted).
     orca_last_update: Mutex<Option<i64>>,
+    /// Button messages (chat_id, message_id) whose single press was claimed; oldest first.
+    orca_pressed: Mutex<Vec<(i64, i32)>>,
     /// message_id → ask id
     by_message: Mutex<HashMap<i32, String>>,
     /// inline_message_id → ask id
@@ -68,6 +70,19 @@ pub struct Shared {
 }
 
 /// Write via a temp file in the same dir, fsync, then rename, so readers never see a torn file.
+const MAX_PRESSED: usize = 1000;
+
+fn load_pressed(dir: &Path) -> Vec<(i64, i32)> {
+    fs::read_to_string(dir.join("orca-pressed"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| {
+            let (c, m) = l.split_once(' ')?;
+            Some((c.parse().ok()?, m.parse().ok()?))
+        })
+        .collect()
+}
+
 fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let tmp = path.with_extension("tmp");
@@ -155,6 +170,7 @@ impl Shared {
                 .map(|d| d.as_secs())
                 .unwrap_or(0),
             orca_last_update: Mutex::new(orca_last_update),
+            orca_pressed: Mutex::new(load_pressed(dir)),
             by_message: Mutex::new(HashMap::new()),
             by_inline: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
@@ -207,6 +223,25 @@ impl Shared {
             None => pending.remove(&telegram_chat),
         };
         save_map(&self.dir, "orca-pending.json", &pending)
+    }
+
+    /// Atomically claim the single press of button message `(chat_id, message_id)`.
+    /// False if it was already claimed. Persisted (bounded to the newest `MAX_PRESSED`).
+    pub fn claim_orca_press(&self, chat_id: i64, message_id: i32) -> Result<bool, String> {
+        let mut pressed = self.orca_pressed.lock().expect("orca_pressed lock");
+        if pressed.contains(&(chat_id, message_id)) {
+            return Ok(false);
+        }
+        let mut next = pressed.clone();
+        next.push((chat_id, message_id));
+        if next.len() > MAX_PRESSED {
+            next.drain(..next.len() - MAX_PRESSED);
+        }
+        let text: String = next.iter().map(|(c, m)| format!("{c} {m}\n")).collect();
+        write_atomic(&self.dir.join("orca-pressed"), text.as_bytes())
+            .map_err(|err| format!("writing orca-pressed: {err}"))?;
+        *pressed = next;
+        Ok(true)
     }
 
     /// True when a persisted `update_id` high-water mark is loaded, so duplicates are detectable.
@@ -418,6 +453,9 @@ mod tests {
         assert_eq!(reloaded.orca_pending(6).as_deref(), Some("nonce6"));
         assert!(reloaded.orca_dedupe_known());
         assert!(!reloaded.claim_orca_update(10).unwrap());
+        assert!(reloaded.claim_orca_press(5, 7).unwrap());
+        assert!(!reloaded.claim_orca_press(5, 7).unwrap());
+        assert!(!Shared::load(&dir).unwrap().claim_orca_press(5, 7).unwrap());
         assert!(reloaded.claim_orca_update(11).unwrap());
         reloaded.set_orca_chat(5, None).unwrap();
         reloaded.set_orca_pending(6, None).unwrap();
@@ -495,6 +533,21 @@ mod tests {
         let state = Shared::load(&dir).unwrap();
         assert!(state.predates_start(0));
         assert!(!state.predates_start(u64::MAX));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn orca_pressed_is_bounded_keeping_newest() {
+        let dir = temp_dir();
+        let state = Shared::load(&dir).unwrap();
+        for m in 0..(MAX_PRESSED as i32 + 5) {
+            assert!(state.claim_orca_press(1, m).unwrap());
+        }
+        let reloaded = Shared::load(&dir).unwrap();
+        assert!(!reloaded
+            .claim_orca_press(1, MAX_PRESSED as i32 + 4)
+            .unwrap());
+        assert!(reloaded.claim_orca_press(1, 0).unwrap(), "oldest evicted");
         let _ = fs::remove_dir_all(&dir);
     }
 

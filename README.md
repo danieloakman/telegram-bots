@@ -217,7 +217,7 @@ private chat:
 id=confirm label=Confirm
 ```
 
-Presses from other users or chats are ignored. Undo works the same way: send an
+Each ask is single-use: the first press is claimed (persisted per chat and message in `orca-pressed`, newest 1000 kept); any later press, same or other button, only gets "That ask has already been answered." and queues nothing. Presses from other users or chats are ignored. Undo works the same way: send an
 Undo button after the action; a later press message means undo.
 
 #### Agent skill

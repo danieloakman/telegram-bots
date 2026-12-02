@@ -236,7 +236,7 @@ fn handle_client(stream: UnixStream, app: &App, state: &Shared) -> Result<(), St
             // Guest asks keep the blocking path: their reply goes through answerGuestQuery.
             if app.orca_enabled() && !choices.is_empty() && guest_query_id.is_none() {
                 // Non-blocking: the press reaches the Orca bot as a new message.
-                match app.post_choices(chat_id, &text, &choices) {
+                match app.post_choices(state, chat_id, &text, &choices) {
                     Ok(message_id) => Response::ok_notify(Some(message_id)),
                     Err(err) => Response::err(err),
                 }

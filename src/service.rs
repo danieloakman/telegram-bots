@@ -479,10 +479,9 @@ impl App {
             .reply_markup
             .as_ref()
             .and_then(|markup| telegram::button_label(markup, data));
-        const ANSWERED: &str = "That ask has already been answered.";
         // Keyboard already removed: settled earlier.
         let Some(label) = label else {
-            let _ = self.telegram.answer_callback(&callback.id, Some(ANSWERED));
+            let _ = self.telegram.answer_callback(&callback.id, None);
             return;
         };
         // Single use per ask: claim the update, then the message, before settling or queueing.
@@ -493,7 +492,17 @@ impl App {
         match state.claim_orca_press(chat_id, message.message_id) {
             Ok(true) => {}
             Ok(false) => {
-                let _ = self.telegram.answer_callback(&callback.id, Some(ANSWERED));
+                // Late press: silent answer, best-effort make sure the message is settled.
+                let _ = self.telegram.answer_callback(&callback.id, None);
+                let target = EditTarget::Chat {
+                    chat_id,
+                    message_id: message.message_id,
+                };
+                let _ = self.telegram.edit(
+                    &target,
+                    &format!("Submitted: {label}"),
+                    Some(telegram::empty_keyboard()),
+                );
                 return;
             }
             Err(err) => {

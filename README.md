@@ -67,7 +67,8 @@ When a slash/`defaultCommand` script runs from a **guest** mention
 (`guestMode = true`), the daemon sets `TELEGRAM_BOTS_GUEST_QUERY_ID` in the
 script environment. The first outbound `ask` (CLI reads that env, or pass
 `--guest-query-id`) answers the guest query via `answerGuestQuery` with the
-prompt and optional inline keyboard. Later asks use normal `sendMessage`.
+prompt (no inline keyboard: `ask --choice` with a guest id is rejected). A
+later ask or reply with the same id fails; it never falls back to `sendMessage`.
 Private chats with no guest id always use `sendMessage`. The daemon does **not**
 auto-ack guest mentions with a “Working…” placeholder.
 
@@ -192,9 +193,9 @@ the method takes only `guest_query_id` and one `InlineQueryResult`; the docs
 state nothing about a time limit, a reply count, editing, buttons or typing.
 So the daemon is conservative: one answer per query id (a second `notify` or
 `post` with the same id fails with `guest query already answered`; the set is
-in memory, so it resets on restart); `post --edit-message-id` and `--button`
-are rejected with a guest id; `ask --choice` on a guest query keeps the
-blocking path. If the handoff to Orca itself fails, the error is sent as the
+persisted in `guest-answered`, newest 1000 kept); `post --edit-message-id`,
+`--button` and `ask --choice` are rejected with a guest id. Guest turns have
+their own queue, so a slow one never delays private or group chats. If the handoff to Orca itself fails, the error is sent as the
 guest answer.
 
 ```nix

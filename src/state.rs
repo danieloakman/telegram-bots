@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
@@ -65,12 +65,21 @@ pub struct Shared {
     by_inline: Mutex<HashMap<String, String>>,
     pending: Mutex<HashMap<String, PendingAsk>>,
     waiters: Mutex<HashMap<String, Arc<AskWaiter>>>,
-    /// Guest query ids already answered (answerGuestQuery is one-shot).
-    consumed_guest_queries: Mutex<HashSet<String>>,
+    /// Guest query ids already answered (answerGuestQuery is one-shot); oldest first, persisted.
+    consumed_guest_queries: Mutex<Vec<String>>,
 }
 
 /// Write via a temp file in the same dir, fsync, then rename, so readers never see a torn file.
 const MAX_PRESSED: usize = 1000;
+const MAX_GUEST_QUERIES: usize = 1000;
+
+fn load_guest_queries(dir: &Path) -> Vec<String> {
+    fs::read_to_string(dir.join("guest-answered"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
 
 fn load_pressed(dir: &Path) -> Vec<(i64, i32)> {
     fs::read_to_string(dir.join("orca-pressed"))
@@ -175,7 +184,7 @@ impl Shared {
             by_inline: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
             waiters: Mutex::new(HashMap::new()),
-            consumed_guest_queries: Mutex::new(HashSet::new()),
+            consumed_guest_queries: Mutex::new(load_guest_queries(dir)),
         }))
     }
 
@@ -272,12 +281,31 @@ impl Shared {
         Ok(true)
     }
 
-    /// Returns true the first time `guest_query_id` is seen (caller should answerGuestQuery).
-    pub fn consume_guest_query(&self, guest_query_id: &str) -> bool {
-        self.consumed_guest_queries
+    /// Ok(true) the first time `guest_query_id` is seen (caller should answerGuestQuery);
+    /// Ok(false) if already answered. Persisted (newest `MAX_GUEST_QUERIES` kept) so a
+    /// restart cannot allow a re-answer. Fails closed: if it cannot be saved, nothing is
+    /// consumed and the caller must not answer.
+    pub fn consume_guest_query(&self, guest_query_id: &str) -> Result<bool, String> {
+        if guest_query_id.is_empty() || guest_query_id.chars().any(|c| !c.is_ascii_graphic()) {
+            return Err("invalid guest query id".into());
+        }
+        let mut seen = self
+            .consumed_guest_queries
             .lock()
-            .expect("consumed_guest_queries lock")
-            .insert(guest_query_id.to_string())
+            .expect("consumed_guest_queries lock");
+        if seen.iter().any(|q| q == guest_query_id) {
+            return Ok(false);
+        }
+        let mut next = seen.clone();
+        next.push(guest_query_id.to_string());
+        if next.len() > MAX_GUEST_QUERIES {
+            next.drain(..next.len() - MAX_GUEST_QUERIES);
+        }
+        let text: String = next.iter().map(|q| format!("{q}\n")).collect();
+        write_atomic(&self.dir.join("guest-answered"), text.as_bytes())
+            .map_err(|err| format!("writing guest-answered: {err}"))?;
+        *seen = next;
+        Ok(true)
     }
 
     pub fn register_ask(&self, ask: PendingAsk) -> Arc<AskWaiter> {
@@ -587,8 +615,14 @@ mod tests {
     fn consume_guest_query_once() {
         let dir = temp_dir();
         let state = Shared::load(&dir).unwrap();
-        assert!(state.consume_guest_query("gq1"));
-        assert!(!state.consume_guest_query("gq1"));
+        assert!(state.consume_guest_query("gq1").unwrap());
+        assert!(!state.consume_guest_query("gq1").unwrap());
+        assert!(state.consume_guest_query("bad id").is_err());
+        let reloaded = Shared::load(&dir).unwrap();
+        assert!(
+            !reloaded.consume_guest_query("gq1").unwrap(),
+            "survives restart"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

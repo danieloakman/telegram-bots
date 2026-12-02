@@ -47,6 +47,8 @@ struct OrcaJob {
     text: String,
 }
 
+const GUEST_BUTTONS_ERR: &str = "guest replies cannot have buttons (ask --choice)";
+
 /// Options for a blocking ask (free-text or inline-keyboard choices).
 pub struct AskOpts<'a> {
     pub role: Option<&'a str>,
@@ -863,15 +865,14 @@ impl App {
         });
     }
 
-    /// Send text via answerGuestQuery when the guest id is still unused; else sendMessage.
+    /// With a guest id: answerGuestQuery once, never a normal send (the guest chat is not
+    /// one the bot can send to). Otherwise sendMessage.
     fn deliver_text(&self, chat_id: i64, guest_query_id: Option<&str>, text: &str, state: &Shared) {
         if let Some(qid) = guest_query_id {
-            if state.consume_guest_query(qid) {
-                if let Err(err) = self.telegram.answer_guest(qid, text, None) {
-                    log::error!("answerGuestQuery failed: {err}");
-                }
-                return;
+            if let Err(err) = self.answer_guest_once(state, qid, text) {
+                log::error!("guest reply dropped: {err}");
             }
+            return;
         }
         if let Err(err) = self.telegram.send(chat_id, text, None) {
             log::error!("send failed: {err}");
@@ -926,7 +927,7 @@ impl App {
     /// Answer a guest query. A guest chat is not one the bot can send to, so a second
     /// answer for the same id is an error rather than a `sendMessage` fallback.
     fn answer_guest_once(&self, state: &Shared, qid: &str, body: &str) -> Result<(), String> {
-        if !state.consume_guest_query(qid) {
+        if !state.consume_guest_query(qid)? {
             return Err("guest query already answered (one reply per query)".into());
         }
         self.telegram.answer_guest(qid, body, None).map(|_| ())
@@ -1014,8 +1015,11 @@ impl App {
     }
 
     pub fn ask(&self, state: &Shared, opts: AskOpts<'_>) -> Result<(String, String), String> {
-        let ask_id = short_id();
         let has_choices = !opts.choices.is_empty();
+        if has_choices && opts.guest_query_id.is_some() {
+            return Err(GUEST_BUTTONS_ERR.into());
+        }
+        let ask_id = short_id();
         let body = format_message(opts.role, opts.text, Some(&ask_id), has_choices);
         let chat_id = match opts.chat_id {
             Some(id) => id,
@@ -1060,10 +1064,14 @@ impl App {
         state: &Shared,
     ) -> Result<(Option<i32>, Option<String>), String> {
         if let Some(qid) = guest_query_id {
-            if state.consume_guest_query(qid) {
-                let inline_id = self.telegram.answer_guest(qid, body, markup)?;
-                return Ok((None, Some(inline_id)));
+            if markup.is_some() {
+                return Err(GUEST_BUTTONS_ERR.into());
             }
+            if !state.consume_guest_query(qid)? {
+                return Err("guest query already answered (one reply per query)".into());
+            }
+            let inline_id = self.telegram.answer_guest(qid, body, None)?;
+            return Ok((None, Some(inline_id)));
         }
         let message_id = self.telegram.send(chat_id, body, markup)?;
         Ok((Some(message_id), None))
@@ -1406,6 +1414,81 @@ mod tests {
         app.route_orca(&guest, "sentinel", Some(42), Some("gq-3"), 4, &state);
         wait_for_stdin(&dir, "guest=gq-3]\nsentinel\n");
         assert_eq!(send_count(&dir), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn slow_guest_turn_does_not_block_private_queue() {
+        let dir = temp_case("guestslow");
+        let (app, state) = orca_app(&dir, &dir.join("state"));
+        std::fs::write(dir.join("slow-guest"), "").unwrap();
+        app.route_orca(
+            &group_message(""),
+            "slow",
+            Some(42),
+            Some("gq-1"),
+            1,
+            &state,
+        );
+        thread::sleep(Duration::from_millis(300));
+        app.route_orca(
+            &tg_message("private", ""),
+            "fast",
+            Some(42),
+            None,
+            2,
+            &state,
+        );
+        let start = Instant::now();
+        wait_for_text(&dir, "fast");
+        assert!(
+            start.elapsed() < Duration::from_secs(4),
+            "private blocked by guest"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn guest_replies_reject_buttons_and_repeat_answers() {
+        let dir = temp_case("guestbtn");
+        let (app, state) = orca_app(&dir, &dir.join("state"));
+        let choices = [AskChoice {
+            id: "y".into(),
+            label: "Yes".into(),
+        }];
+        let err = app
+            .ask(
+                &state,
+                AskOpts {
+                    role: None,
+                    text: "ok?",
+                    timeout: Duration::from_millis(10),
+                    chat_id: Some(1),
+                    choices: &choices,
+                    guest_query_id: Some("gq-1"),
+                },
+            )
+            .unwrap_err();
+        assert!(err.contains("buttons"), "{err}");
+        let err = app
+            .send_ask(
+                1,
+                Some("gq-2"),
+                "x",
+                Some(telegram::empty_keyboard()),
+                &state,
+            )
+            .unwrap_err();
+        assert!(err.contains("buttons"), "{err}");
+        // Rejected before consuming: the query id is still free.
+        assert!(state.consume_guest_query("gq-2").unwrap());
+        // Already answered: error, no fallback send to the guest chat.
+        let err = app.answer_guest_once(&state, "gq-2", "again").unwrap_err();
+        assert!(err.contains("already answered"), "{err}");
+        let err = app
+            .send_ask(1, Some("gq-2"), "x", None, &state)
+            .unwrap_err();
+        assert!(err.contains("already answered"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

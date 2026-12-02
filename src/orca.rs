@@ -416,6 +416,7 @@ while [ $# -gt 0 ]; do
 done
 cat > "$D/stdin"
 if [ -f "$D/slow" ]; then sleep 5; fi
+if [ -f "$D/slow-guest" ] && grep -q ' guest=' "$D/stdin"; then sleep 5; fi
 if [ -f "$D/fail" ]; then echo boom >&2; exit 3; fi
 if [ -f "$D/missing" ] && echo "$ARGS" | grep -q -- "--chat $(cat "$D/missing") "; then
   echo "error: runtime_error: BrownFam has no chat $(cat "$D/missing"), so pick one" >&2; exit 1

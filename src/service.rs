@@ -3,7 +3,7 @@ use std::process::Command;
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use frankenstein::types::{CallbackQuery, ChatType, Message};
 use frankenstein::updates::{Update, UpdateContent};
@@ -24,8 +24,17 @@ pub struct App {
     /// Per-Telegram-chat queues so sends for one chat never overlap.
     orca_queues: Mutex<HashMap<i64, Sender<OrcaJob>>>,
     /// The bot's own (id, username) from getMe, cached after the first success.
-    bot_identity: Mutex<Option<(u64, String)>>,
+    bot_identity: Mutex<IdentityCache>,
 }
+
+#[derive(Default)]
+struct IdentityCache {
+    me: Option<(u64, String)>,
+    last_failure: Option<Instant>,
+}
+
+/// Minimum gap between getMe retries after a failure.
+const GETME_RETRY: Duration = Duration::from_secs(30);
 
 struct OrcaJob {
     user_id: i64,
@@ -64,7 +73,7 @@ impl App {
             telegram,
             orca,
             orca_queues: Mutex::new(HashMap::new()),
-            bot_identity: Mutex::new(None),
+            bot_identity: Mutex::new(IdentityCache::default()),
         }
     }
 
@@ -89,14 +98,29 @@ impl App {
 
     /// The bot's (id, username), fetched once and cached; `None` if getMe failed.
     fn bot_identity(&self) -> Option<(u64, String)> {
-        let mut cached = self.bot_identity.lock().expect("bot_identity lock");
-        if cached.is_none() {
-            match self.telegram.me() {
-                Ok(me) => *cached = Some(me),
-                Err(err) => log::warn!("orca: getMe failed: {err}"),
+        {
+            let cache = self.bot_identity.lock().expect("bot_identity lock");
+            if cache.me.is_some() {
+                return cache.me.clone();
+            }
+            if cache
+                .last_failure
+                .is_some_and(|t| t.elapsed() < GETME_RETRY)
+            {
+                return None;
             }
         }
-        cached.clone()
+        // getMe runs without the lock held; a failure is retried after GETME_RETRY.
+        let result = self.telegram.me();
+        let mut cache = self.bot_identity.lock().expect("bot_identity lock");
+        match result {
+            Ok(me) => cache.me = Some(me),
+            Err(err) => {
+                log::warn!("orca: getMe failed, group messages ignored until it succeeds: {err}");
+                cache.last_failure = Some(Instant::now());
+            }
+        }
+        cache.me.clone()
     }
 
     fn poll_once(self: &Arc<Self>, state: &Arc<Shared>) -> Result<(), String> {
@@ -153,6 +177,9 @@ impl App {
         let user_id = message.from.as_ref().map(|u| u.id);
         if !self.settings.allows_user(user_id) {
             log::info!("ignored message from disallowed user_id={user_id:?}");
+            return Ok(());
+        }
+        if self.orca.is_some() && !self.group_message_permitted(&message, user_id) {
             return Ok(());
         }
         let Some(text) = message.text.as_deref().map(str::trim) else {
@@ -287,6 +314,37 @@ impl App {
         }
 
         Ok(())
+    }
+
+    /// Orca mode, group chats only (always true elsewhere): the sender must be listed in a
+    /// non-empty `allowedUserIds` (no open-when-empty), and a `/cmd@name` must name this bot.
+    fn group_message_permitted(&self, message: &Message, user_id: Option<u64>) -> bool {
+        if !matches!(
+            message.chat.type_field,
+            ChatType::Group | ChatType::Supergroup
+        ) {
+            return true;
+        }
+        let listed =
+            user_id.is_some_and(|id| self.settings.allowed_user_ids.contains(&(id as i64)));
+        if !listed {
+            log::info!("orca: ignored group message from unlisted sender");
+            return false;
+        }
+        let suffix = message
+            .text
+            .as_deref()
+            .and_then(|t| commands::slash_bot_suffix(t.trim()));
+        if let Some(suffix) = suffix {
+            let own = self
+                .bot_identity()
+                .is_some_and(|(_, name)| name.eq_ignore_ascii_case(suffix));
+            if !own {
+                log::debug!("orca: ignored group command for another bot");
+                return false;
+            }
+        }
+        true
     }
 
     /// Queue a free-form message from an allowed user for the Orca bot: private chats, or
@@ -1135,7 +1193,7 @@ mod tests {
             Telegram::new("test-token"),
             Some(crate::orca::tests::orca(cli)),
         );
-        *app.bot_identity.lock().unwrap() = Some((99, "BrownFamBot".to_string()));
+        app.bot_identity.lock().unwrap().me = Some((99, "BrownFamBot".to_string()));
         (Arc::new(app), Shared::load(state_dir).unwrap())
     }
 
@@ -1295,6 +1353,108 @@ mod tests {
         );
         wait_for_stdin(&dir, "[telegram fam chat=1 user=42]\n@BrownFamBot yo\n");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn group_from(user: u64, text: &str) -> Message {
+        serde_json::from_str(&format!(
+            r#"{{"message_id":2,"date":4102444800,"chat":{{"id":1,"type":"supergroup"}},"from":{{"id":{user},"is_bot":false,"first_name":"x"}},"text":{}}}"#,
+            serde_json::to_string(text).unwrap()
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn group_gate_requires_listed_sender_and_own_bot_suffix() {
+        let dir = temp_case("ggate");
+        let (app, _state) = orca_app(&dir, &dir.join("state"));
+        let ok = |u: u64, t: &str| app.group_message_permitted(&group_from(u, t), Some(u));
+        assert!(ok(42, "/a hi"));
+        assert!(ok(42, "/help@brownfambot"));
+        assert!(!ok(42, "/help@OtherBot"));
+        assert!(!ok(7, "/a hi"));
+        let private: Message = tg_message("private", "");
+        assert!(app.group_message_permitted(&private, Some(7)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_allowlist_group_message_does_nothing() {
+        let dir = temp_case("gempty");
+        let settings: Settings = serde_json::from_str(
+            r#"{"instance":"fam","chatIds":[1],"allowedUserIds":[],"orca":{"bot":"BrownFam"}}"#,
+        )
+        .unwrap();
+        let cli = crate::orca::tests::fake_cli(
+            &dir,
+            r#"{"ok":true}"#,
+            &crate::orca::tests::chats_with_new(),
+        );
+        let app = Arc::new(App::new(
+            settings,
+            Telegram::new("test-token"),
+            Some(crate::orca::tests::orca(cli)),
+        ));
+        app.bot_identity.lock().unwrap().me = Some((99, "BrownFamBot".to_string()));
+        let state = Shared::load(&dir.join("state")).unwrap();
+        assert!(!app.group_message_permitted(&group_from(42, "/a hi"), Some(42)));
+        app.handle_message(group_from(42, "@BrownFamBot hi"), &state, None, 1)
+            .unwrap();
+        app.route_orca(
+            &group_message(""),
+            "@BrownFamBot hi",
+            Some(42),
+            false,
+            2,
+            &state,
+        );
+        // Private sentinel is rejected too (empty list never routes); nothing is sent.
+        app.route_orca(&tg_message("private", ""), "p", Some(42), false, 3, &state);
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(send_count(&dir), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn group_messages_ignored_while_getme_is_failing() {
+        let dir = temp_case("gme");
+        let (app, state) = orca_app(&dir, &dir.join("state"));
+        {
+            let mut cache = app.bot_identity.lock().unwrap();
+            cache.me = None;
+            cache.last_failure = Some(Instant::now());
+        }
+        assert_eq!(app.bot_identity(), None);
+        app.route_orca(
+            &group_message(""),
+            "@BrownFamBot hi",
+            Some(42),
+            false,
+            1,
+            &state,
+        );
+        app.route_orca(
+            &tg_message("private", ""),
+            "sentinel",
+            Some(42),
+            false,
+            2,
+            &state,
+        );
+        wait_for_text(&dir, "sentinel");
+        assert_eq!(send_count(&dir), 1, "private routing is unaffected");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strip_mention_trailing_punctuation_and_exact_name() {
+        assert_eq!(strip_mention("@bot.", "bot").as_deref(), Some("."));
+        assert_eq!(
+            strip_mention("hi @bot, hi", "bot").as_deref(),
+            Some("hi , hi")
+        );
+        assert_eq!(strip_mention("hey @Bot?", "bot").as_deref(), Some("hey ?"));
+        assert_eq!(strip_mention("@botx hi", "bot"), None);
+        assert_eq!(strip_mention("@bot_ hi", "bot"), None);
     }
 
     #[test]

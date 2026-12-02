@@ -45,6 +45,9 @@ enum Command {
         /// Destination chat (default: TELEGRAM_BOTS_CHAT_ID, else settings chatIds[0]).
         #[arg(long, env = "TELEGRAM_BOTS_CHAT_ID")]
         chat_id: Option<i64>,
+        /// Answer a guest query instead of sending to a chat (default: TELEGRAM_BOTS_GUEST_QUERY_ID).
+        #[arg(long, env = "TELEGRAM_BOTS_GUEST_QUERY_ID")]
+        guest_query_id: Option<String>,
         /// Message body. If omitted, read stdin.
         text: Option<String>,
     },
@@ -75,6 +78,9 @@ enum Command {
         /// Edit this message id instead of sending a new message.
         #[arg(long)]
         edit_message_id: Option<i32>,
+        /// Answer a guest query (no buttons/edit; default: TELEGRAM_BOTS_GUEST_QUERY_ID).
+        #[arg(long, env = "TELEGRAM_BOTS_GUEST_QUERY_ID")]
+        guest_query_id: Option<String>,
         /// Button as `Label=callback-data` (repeatable, data max 64 bytes).
         #[arg(long = "button", value_name = "LABEL=DATA", value_parser = parse_button)]
         buttons: Vec<Button>,
@@ -146,6 +152,7 @@ fn run() -> Result<(), String> {
         Command::Notify {
             role,
             chat_id,
+            guest_query_id,
             text,
         } => {
             let text = message_text(text)?;
@@ -155,6 +162,7 @@ fn run() -> Result<(), String> {
                     text,
                     role,
                     chat_id,
+                    guest_query_id,
                 },
             )
         }
@@ -196,6 +204,7 @@ fn run() -> Result<(), String> {
         Command::Post {
             chat_id,
             edit_message_id,
+            guest_query_id,
             buttons,
             text,
         } => {
@@ -207,6 +216,7 @@ fn run() -> Result<(), String> {
                     chat_id,
                     buttons,
                     edit_message_id,
+                    guest_query_id,
                 },
             )?;
             if !response.ok {

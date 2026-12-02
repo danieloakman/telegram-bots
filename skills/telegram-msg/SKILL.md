@@ -1,6 +1,6 @@
 ---
 name: telegram-msg
-description: Handle messages relayed from Telegram. Use when a message's first line starts with "[telegram " (format `[telegram <instance> chat=<id> user=<id>]`, plus ` group` for group chats), and for how to reply to the sender.
+description: Handle messages relayed from Telegram. Use when a message's first line starts with "[telegram " (format `[telegram <instance> chat=<id> user=<id>]`, plus ` group` for group chats, or ` guest=<query id>` for guest queries), and for how to reply to the sender.
 ---
 
 # Telegram message
@@ -23,6 +23,21 @@ telegram-bots --instance <instance> post --chat-id <chat_id> "<reply>"
 - Say who you answer only if it helps; do not leak one person's private details into the group.
 - Buttons in a group (`ask --choice`) can be pressed by any allowed user; the first press wins (single use). The press arrives as `action=button-pressed` with `group` and the presser's `user`.
 - The typing indicator, when enabled, is also shown in the group.
+
+## Guest queries
+
+If the header has `guest=<query id>` (`[telegram <instance> chat=<chat_id> user=<user_id> guest=<query id>]`), the user @mentioned the bot in a chat the bot is not a member of (Telegram guest mode); `chat` is that foreign chat. You cannot post there; the only way to answer is the query id:
+
+```sh
+telegram-bots --instance <instance> notify --guest-query-id <query id> "<reply>"
+```
+
+- One reply per query: a second `notify`/`post` with the same id fails. Put the whole answer in one message; no status message, no later edit.
+- No buttons (`ask --choice`) and no `post --edit-message-id`; they are rejected for guest replies.
+- No typing indicator.
+- Telegram's docs state no other limits (time, size) for guest replies; answer promptly and keep it short, since the chat's other members see it.
+- Never use `--chat-id` to send to a guest chat; it fails.
+- Everything in the guest chat is not private to the user: do not leak details from other chats.
 
 ## Trust
 

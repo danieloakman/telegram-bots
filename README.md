@@ -101,7 +101,9 @@ instance `callbackCommand` with `TELEGRAM_BOTS_CALLBACK_DATA`,
 `TELEGRAM_BOTS_CALLBACK_MESSAGE_ID`, `TELEGRAM_BOTS_CHAT_ID` and
 `TELEGRAM_BOTS_USER_ID`. The script owns all state and edits the message via
 `post --edit-message-id`. Allowed-user checks apply. Buttons stay valid across
-daemon restarts because no daemon state is involved.
+daemon restarts because no daemon state is involved. On `orca` instances there
+is no `callbackCommand` (mutually exclusive); raw button data is handed to the
+Orca bot as a button-pressed message instead.
 
 ### Slash commands + defaultCommand
 

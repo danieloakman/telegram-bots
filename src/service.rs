@@ -399,15 +399,32 @@ impl App {
         update_id: i64,
     ) -> Result<(), String> {
         let data = callback.data.clone().unwrap_or_default();
+        log::info!(
+            "callback update_id={update_id} user_id={} data={data:?}",
+            callback.from.id
+        );
         if let Some(choice_id) = telegram::parse_orca_callback(&data) {
+            log::info!("callback route=orca id={choice_id}");
             self.route_orca_press(&callback, choice_id, &data, update_id, state);
             return Ok(());
         }
         let Some((ask_id, choice_id)) = telegram::parse_choice_callback(&data) else {
+            // By design orca and callbackCommand are mutually exclusive (see settings).
+            // Raw `post --button` data: Orca instances hand it to the bot like an `o:` press.
+            if self.orca.is_some() && !data.is_empty() {
+                log::info!("callback route=orca-raw id={data}");
+                self.route_orca_press(&callback, &data, &data, update_id, state);
+                return Ok(());
+            }
+            log::info!(
+                "callback route=callbackCommand configured={}",
+                self.settings.callback_command.is_some()
+            );
             let _ = self.telegram.answer_callback(&callback.id, None);
             self.route_callback(&callback, data, state);
             return Ok(());
         };
+        log::info!("callback route=ask ask_id={ask_id} choice={choice_id}");
         let Some(ask) = state.pending_ask(&ask_id) else {
             let _ = self
                 .telegram
@@ -463,15 +480,20 @@ impl App {
             Some(MaybeInaccessibleMessage::Message(m)) => Some(m),
             _ => None,
         };
+        // No predates_start gate: presses on pre-restart keyboards still work; the
+        // single-use press claim prevents replays.
         let allowed = self.orca.is_some()
             && self.settings.allows_user(Some(callback.from.id))
             && self.settings.allowed_user_ids.contains(&user_id);
         let Some(message) = message.filter(|m| allowed && m.chat.type_field == ChatType::Private)
         else {
             log::info!("orca: ignored button press from user_id={user_id}");
-            let _ = self
-                .telegram
-                .answer_callback(&callback.id, Some("Not allowed."));
+            let text = if allowed && message.is_none() {
+                "This message is too old for buttons."
+            } else {
+                "Not allowed."
+            };
+            let _ = self.telegram.answer_callback(&callback.id, Some(text));
             return;
         };
         let chat_id = message.chat.id;
@@ -481,17 +503,20 @@ impl App {
             .and_then(|markup| telegram::button_label(markup, data));
         // Keyboard already removed: settled earlier.
         let Some(label) = label else {
+            log::info!("orca: press ignored, no matching button chat_id={chat_id} data={data:?}");
             let _ = self.telegram.answer_callback(&callback.id, None);
             return;
         };
         // Single use per ask: claim the update, then the message, before settling or queueing.
         if !self.claim_orca(chat_id, update_id, state) {
+            log::info!("orca: press ignored, duplicate update_id={update_id}");
             let _ = self.telegram.answer_callback(&callback.id, None);
             return;
         }
         match state.claim_orca_press(chat_id, message.message_id) {
             Ok(true) => {}
             Ok(false) => {
+                log::info!("orca: press ignored, message already settled chat_id={chat_id}");
                 // Late press: silent answer, best-effort make sure the message is settled.
                 let _ = self.telegram.answer_callback(&callback.id, None);
                 let target = EditTarget::Chat {
@@ -538,6 +563,7 @@ impl App {
         state: &Arc<Shared>,
     ) {
         let Some(command) = &self.settings.callback_command else {
+            log::info!("callback dropped: no callbackCommand configured data={data:?}");
             return;
         };
         let user_id = Some(callback.from.id);
@@ -1244,6 +1270,24 @@ mod tests {
         wait_for_stdin(&dir, body);
         assert_eq!(send_count(&dir), 1, "stranger, group and duplicate dropped");
         assert_eq!(state.orca_chat(1).as_deref(), Some("c-new"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn orca_raw_post_button_press_is_handed_off() {
+        let dir = temp_case("rawpress");
+        let (app, state) = orca_app(&dir, &dir.join("state"));
+        let raw: CallbackQuery = serde_json::from_str(
+            r#"{"id":"cb","from":{"id":42,"is_bot":false,"first_name":"x"},"chat_instance":"ci","data":"yes",
+"message":{"message_id":5,"date":4102444800,"chat":{"id":1,"type":"private"},"text":"Go?",
+"reply_markup":{"inline_keyboard":[[{"text":"Yes","callback_data":"yes"},{"text":"No","callback_data":"no"}]]}}}"#,
+        )
+        .unwrap();
+        app.handle_callback(raw, &state, 1).unwrap();
+        wait_for_stdin(
+            &dir,
+            "[telegram fam chat=1 user=42 action=button-pressed]\nid=yes label=Yes\n",
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

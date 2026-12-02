@@ -22,4 +22,5 @@ fn skill_command_prints_the_skill_file() {
     assert!(body.contains("## Status messages"));
     assert!(body.contains("--edit-message-id"));
     assert!(body.contains("--choice undo=Undo --choice ok=Keep"));
+    assert!(body.contains("action=button-pressed"));
 }

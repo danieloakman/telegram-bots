@@ -48,7 +48,8 @@ enum Command {
         /// Message body. If omitted, read stdin.
         text: Option<String>,
     },
-    /// Ask a question and block until a Telegram reply (or timeout).
+    /// Ask a question and block until a Telegram reply (or timeout). With `--choice` on an
+    /// Orca instance it returns at once (prints the message id); the press arrives as a message.
     Ask {
         #[arg(long, default_value = "agent")]
         role: String,
@@ -184,8 +185,12 @@ fn run() -> Result<(), String> {
             if !response.ok {
                 return Err(response.error.unwrap_or_else(|| "ask failed".into()));
             }
-            let answer = response.answer.unwrap_or_default();
-            println!("{answer}");
+            match (response.answer, response.message_id) {
+                (Some(answer), _) => println!("{answer}"),
+                // Orca mode with choices: posted, answer arrives as a message.
+                (None, Some(message_id)) => println!("{message_id}"),
+                (None, None) => println!(),
+            }
             Ok(())
         }
         Command::Post {

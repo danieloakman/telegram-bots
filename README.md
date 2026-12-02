@@ -42,6 +42,10 @@ When any `--choice id=Label` is present, the ask shows an inline keyboard and
 the printed answer is the **choice id** (e.g. `confirm`). Without `--choice`,
 reply to the ask message or send `/a <answer>` as before.
 
+On an instance with `orca` set, `ask --choice` does not block: it posts the
+buttons, prints the message id and returns. See "Button presses" under Orca route.
+`ask` without `--choice` still blocks.
+
 ## Daemon environment
 
 | Variable | Purpose |
@@ -196,6 +200,25 @@ as an accepted private message is queued for Orca (before the handoff). Best
 effort: failures are logged at warn and never affect the handoff. Default
 `"none"`. The CLI equivalent is `telegram-bots typing [--chat-id <id>]` (via
 the daemon socket, like `notify`); the indicator lasts about 5 seconds.
+
+#### Button presses
+
+On an Orca instance, `ask --choice id=Label` posts the question with buttons and
+returns immediately. Button data is stateless (`o:<id>`, `id` max 62 bytes;
+`o:` and `a:` are reserved for `post --button`). A press from an allowed user in a
+private chat:
+
+- answers the callback query (stops the spinner),
+- edits the original message to `Confirmed.` / `Cancelled.` / `Chose: <label>` and removes the keyboard,
+- is handed to the Orca bot as a new message in the same chat, through the same per-chat queue, chat link and fence rules as text:
+
+```
+[telegram <instance> chat=<chat_id> user=<user_id> action=button-pressed]
+id=confirm label=Confirm
+```
+
+Each ask is single-use: the first press is claimed (persisted per chat and message in `orca-pressed`, newest 1000 kept); any later press, same or other button, is answered silently, queues nothing, and best-effort settles the message (`Submitted: <label>`, keyboard removed). Presses from other users or chats are ignored. Undo works the same way: send an
+Undo button after the action; a later press message means undo.
 
 #### Agent skill
 

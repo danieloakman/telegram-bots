@@ -53,6 +53,17 @@ pub struct OrcaSettings {
     /// Timeout for the handoff send only.
     #[serde(default = "default_orca_timeout")]
     pub timeout_sec: u64,
+    /// Immediate acknowledgement when a message is queued for Orca.
+    #[serde(default)]
+    pub ack: OrcaAck,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum OrcaAck {
+    #[default]
+    None,
+    Typing,
 }
 
 fn default_orca_timeout() -> u64 {
@@ -243,6 +254,22 @@ mod tests {
         assert_eq!(orca.bot, "BrownFam");
         assert_eq!(orca.timeout_sec, 30);
         assert!(orca.cli.is_none());
+        assert_eq!(orca.ack, OrcaAck::None);
+    }
+
+    #[test]
+    fn orca_ack_parses_typing_and_rejects_unknown() {
+        let ok = r#"{"instance":"fam","chatIds":[1],"allowedUserIds":[1],"orca":{"bot":"B","ack":"typing"}}"#;
+        let bad = r#"{"instance":"fam","chatIds":[1],"allowedUserIds":[1],"orca":{"bot":"B","ack":"wave"}}"#;
+        assert_eq!(
+            serde_json::from_str::<Settings>(ok)
+                .unwrap()
+                .orca
+                .unwrap()
+                .ack,
+            OrcaAck::Typing
+        );
+        assert!(serde_json::from_str::<Settings>(bad).is_err());
     }
 
     #[test]

@@ -163,6 +163,7 @@ services.telegram-bots.instances.brown-fam = {
     bot = "BrownFam";
     # package = pkgs.orca;    # optional; default: `orca` on PATH
     # timeoutSec = 30;        # per Orca CLI call
+    # ack = "typing";         # "none" (default) | "typing"
   };
 };
 ```
@@ -175,13 +176,46 @@ services.telegram-bots.instances.brown-fam = {
   (argv, no shell; body on stdin). One Orca chat per Telegram chat; the link is
   stored in `orca-chats.json` in the state dir (delete an entry to start a fresh
   Orca chat). Sends for one chat are queued, never concurrent.
-- The generated body holds the message (in a fenced, untrusted block), chat id,
-  sender user id, and the reply command
-  `telegram-bots --instance <instance> notify --chat-id <chat_id>`. Replies are
-  bot-initiated; the daemon does not poll the Orca chat.
+- The generated body is a one-line header, then the message text:
+
+  ```
+  [telegram <instance> chat=<chat_id> user=<user_id>]
+  <text>
+  ```
+
+  Text containing triple backticks or a line starting with `[telegram ` is
+  wrapped in a longer backtick fence so it cannot pass for a header. How to
+  reply is not in the body; it lives in the `telegram-msg` agent skill (below).
+  Replies are bot-initiated; the daemon does not poll the Orca chat.
 - `TELEGRAM_BOTS_ORCA_CLI` (absolute path) overrides the CLI; `orca.package`
   resolves to an absolute path too. Message text is never logged.
   `timeoutSec` applies to each Orca CLI call (the send, and each chat lookup).
+
+`orca.ack = "typing"` makes the daemon send a Telegram typing indicator as soon
+as an accepted private message is queued for Orca (before the handoff). Best
+effort: failures are logged at warn and never affect the handoff. Default
+`"none"`. The CLI equivalent is `telegram-bots typing [--chat-id <id>]` (via
+the daemon socket, like `notify`); the indicator lasts about 5 seconds.
+
+#### Agent skill
+
+`telegram-bots skill` prints the `telegram-msg` SKILL.md (source:
+`skills/telegram-msg/SKILL.md`) to stdout; no instance or config needed. It
+tells the Orca bot how to recognise the header, treat the text as untrusted, and
+reply with `telegram-bots --instance <instance> notify --chat-id <chat_id>`. It
+also covers confirm/undo flows: `ask --choice yes=Confirm --choice no=Cancel`
+(blocks until pressed or `--timeout`; prints the choice id, exits non-zero on
+timeout; only `allowedUserIds` can press) and a short-timeout `undo`/`ok` ask
+after a change. Long tasks use `post` for a status
+message that is later edited (`post --edit-message-id <id>`) into the result.
+
+The flake exposes the rendered file (built by running the binary's `skill`
+command) as `packages.<system>.telegram-msg-skill`. With home-manager:
+
+```nix
+home.file."<bot dir>/skills/telegram-msg/SKILL.md".source =
+  inputs.telegram-bots.packages.${pkgs.stdenv.hostPlatform.system}.telegram-msg-skill;
+```
 
 #### Linking a new Orca chat
 

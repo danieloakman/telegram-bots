@@ -61,13 +61,14 @@ Daemon socket: `$STATE_DIRECTORY/telegram-bots.sock` (or `TELEGRAM_BOTS_SOCKET`)
 CLI notify/ask/ping ignore `STATE_DIRECTORY` and use `TELEGRAM_BOTS_SOCKET` or
 `~/.local/state/telegram-bots-<instance>/telegram-bots.sock`.
 
-### Guest asks
+### Guest asks (command scripts)
 
 When a slash/`defaultCommand` script runs from a **guest** mention
 (`guestMode = true`), the daemon sets `TELEGRAM_BOTS_GUEST_QUERY_ID` in the
 script environment. The first outbound `ask` (CLI reads that env, or pass
 `--guest-query-id`) answers the guest query via `answerGuestQuery` with the
-prompt and optional inline keyboard. Later asks use normal `sendMessage`.
+prompt (no inline keyboard: `ask --choice` with a guest id is rejected). A
+later ask or reply with the same id fails; it never falls back to `sendMessage`.
 Private chats with no guest id always use `sendMessage`. The daemon does **not**
 auto-ack guest mentions with a “Working…” placeholder.
 
@@ -171,6 +172,31 @@ chat id); queue, dedupe and fencing are unchanged. The header marks groups:
 `[telegram <inst> chat=<id> user=<sender> group]`. Private headers are
 unchanged. Button presses in groups work for any allowed user (single use) and
 carry the `group` marker; the typing ack also applies in groups.
+
+#### Guest queries (`guestMode = true`)
+
+When an allowed user `@mentions` the bot in a chat it is not a member of
+(Telegram guest mode), the daemon hands it to the Orca bot, fail-closed on
+`allowedUserIds` (other senders are dropped with an INFO log; so are forwards
+and messages without a usable query id). `allowedChatIds` is not applied (the
+chat is foreign); the sender is the gate. The header is
+`[telegram <inst> chat=<guest chat id> user=<sender> guest=<guest_query_id>]`;
+the bot mention is stripped. All guest queries share one Orca chat (subject
+`Telegram guest <nonce>`, key `0` in `orca-chats.json`), because a guest chat id
+may coincide with an unrelated chat the bot is in. Queue, dedupe and fencing are
+unchanged. No typing ack (the chat is not reachable by `sendChatAction`).
+
+The agent replies with `notify --guest-query-id <id> "<reply>"` (or `post`),
+which calls `answerGuestQuery` with an inline article result. Bot API limits,
+from the docs (`answerGuestQuery`, `SentGuestMessage`, `Message.guest_query_id`):
+the method takes only `guest_query_id` and one `InlineQueryResult`; the docs
+state nothing about a time limit, a reply count, editing, buttons or typing.
+So the daemon is conservative: one answer per query id (a second `notify` or
+`post` with the same id fails with `guest query already answered`; the set is
+persisted in `guest-answered`, newest 1000 kept); `post --edit-message-id`,
+`--button` and `ask --choice` are rejected with a guest id. Guest turns have
+their own queue, so a slow one never delays private or group chats. If the handoff to Orca itself fails, the error is sent as the
+guest answer.
 
 ```nix
 services.telegram-bots.instances.brown-fam = {
@@ -289,7 +315,7 @@ landed and a new chat is started.
   `<name>.corrupt-<nanos>` and treated as empty (existing Orca chats are then
   not re-linked automatically). Any other read error (permissions, I/O) stops
   the daemon at start.
-- Forwarded messages and guest queries are ignored.
+- Forwarded messages are ignored. Guest queries need `guestMode = true` and an allowed sender (see Guest queries).
 
 ## Develop
 

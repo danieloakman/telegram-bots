@@ -20,6 +20,9 @@ pub enum Request {
         role: Option<String>,
         #[serde(default)]
         chat_id: Option<i64>,
+        /// Answer this guest query (answerGuestQuery) instead of sending to a chat.
+        #[serde(default)]
+        guest_query_id: Option<String>,
     },
     Ask {
         text: String,
@@ -48,6 +51,9 @@ pub enum Request {
         /// Edit this message instead of sending a new one.
         #[serde(default)]
         edit_message_id: Option<i32>,
+        /// Answer this guest query; no buttons or edits.
+        #[serde(default)]
+        guest_query_id: Option<String>,
     },
     /// Show the typing indicator in a chat.
     Typing {
@@ -90,11 +96,11 @@ pub struct Response {
 }
 
 impl Response {
-    fn ok_notify(message_id: i32) -> Self {
+    fn ok_notify(message_id: Option<i32>) -> Self {
         Self {
             ok: true,
             error: None,
-            message_id: Some(message_id),
+            message_id,
             ask_id: None,
             answer: None,
         }
@@ -190,7 +196,14 @@ fn handle_client(stream: UnixStream, app: &App, state: &Shared) -> Result<(), St
             text,
             role,
             chat_id,
-        } => match app.notify(chat_id, role.as_deref(), &text) {
+            guest_query_id,
+        } => match app.notify(
+            state,
+            chat_id,
+            guest_query_id.as_deref(),
+            role.as_deref(),
+            &text,
+        ) {
             Ok(message_id) => Response::ok_notify(message_id),
             Err(err) => Response::err(err),
         },
@@ -199,7 +212,15 @@ fn handle_client(stream: UnixStream, app: &App, state: &Shared) -> Result<(), St
             chat_id,
             buttons,
             edit_message_id,
-        } => match app.send_raw(chat_id, &text, &buttons, edit_message_id) {
+            guest_query_id,
+        } => match app.send_raw(
+            state,
+            chat_id,
+            guest_query_id.as_deref(),
+            &text,
+            &buttons,
+            edit_message_id,
+        ) {
             Ok(message_id) => Response::ok_notify(message_id),
             Err(err) => Response::err(err),
         },
@@ -216,7 +237,7 @@ fn handle_client(stream: UnixStream, app: &App, state: &Shared) -> Result<(), St
             if app.orca_enabled() && !choices.is_empty() && guest_query_id.is_none() {
                 // Non-blocking: the press reaches the Orca bot as a new message.
                 match app.post_choices(chat_id, &text, &choices) {
-                    Ok(message_id) => Response::ok_notify(message_id),
+                    Ok(message_id) => Response::ok_notify(Some(message_id)),
                     Err(err) => Response::err(err),
                 }
             } else {
@@ -266,12 +287,19 @@ mod tests {
             text: "hello".into(),
             role: Some("agent".into()),
             chat_id: None,
+            guest_query_id: Some("gq".into()),
         };
         let json = serde_json::to_string(&request).unwrap();
         assert!(json.contains(r#""cmd":"notify""#));
         let parsed: Request = serde_json::from_str(&json).unwrap();
         match parsed {
-            Request::Notify { text, role, .. } => {
+            Request::Notify {
+                text,
+                role,
+                guest_query_id,
+                ..
+            } => {
+                assert_eq!(guest_query_id.as_deref(), Some("gq"));
                 assert_eq!(text, "hello");
                 assert_eq!(role.as_deref(), Some("agent"));
             }
@@ -297,6 +325,7 @@ mod tests {
                 data: "u:abc".into(),
             }],
             edit_message_id: Some(7),
+            guest_query_id: None,
         };
         let json = serde_json::to_string(&request).unwrap();
         assert!(json.contains(r#""cmd":"post""#));

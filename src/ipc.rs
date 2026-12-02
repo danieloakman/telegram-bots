@@ -212,19 +212,27 @@ fn handle_client(stream: UnixStream, app: &App, state: &Shared) -> Result<(), St
             guest_query_id,
         } => {
             let choices = choices.unwrap_or_default();
-            match app.ask(
-                state,
-                AskOpts {
-                    role: role.as_deref(),
-                    text: &text,
-                    timeout: Duration::from_secs(timeout_sec),
-                    chat_id,
-                    choices: &choices,
-                    guest_query_id: guest_query_id.as_deref(),
-                },
-            ) {
-                Ok((ask_id, answer)) => Response::ok_ask(ask_id, answer),
-                Err(err) => Response::err(err),
+            if app.orca_enabled() && !choices.is_empty() {
+                // Non-blocking: the press reaches the Orca bot as a new message.
+                match app.post_choices(chat_id, &text, &choices) {
+                    Ok(message_id) => Response::ok_notify(message_id),
+                    Err(err) => Response::err(err),
+                }
+            } else {
+                match app.ask(
+                    state,
+                    AskOpts {
+                        role: role.as_deref(),
+                        text: &text,
+                        timeout: Duration::from_secs(timeout_sec),
+                        chat_id,
+                        choices: &choices,
+                        guest_query_id: guest_query_id.as_deref(),
+                    },
+                ) {
+                    Ok((ask_id, answer)) => Response::ok_ask(ask_id, answer),
+                    Err(err) => Response::err(err),
+                }
             }
         }
     };

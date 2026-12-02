@@ -194,6 +194,43 @@ pub fn data_keyboard(buttons: &[Button]) -> InlineKeyboardMarkup {
         .build()
 }
 
+/// Prefix of callback data on buttons whose presses go to the Orca bot.
+const ORCA_PREFIX: &str = "o:";
+
+/// Longest choice id that fits Telegram's 64-byte callback data with the Orca prefix.
+pub const ORCA_ID_MAX: usize = 64 - ORCA_PREFIX.len();
+
+/// One row of stateless buttons whose presses are handed to the Orca bot.
+pub fn orca_keyboard(choices: &[AskChoice]) -> InlineKeyboardMarkup {
+    let row = choices
+        .iter()
+        .map(|choice| {
+            InlineKeyboardButton::builder()
+                .text(choice.label.clone())
+                .callback_data(format!("{ORCA_PREFIX}{}", choice.id))
+                .build()
+        })
+        .collect();
+    InlineKeyboardMarkup::builder()
+        .inline_keyboard(vec![row])
+        .build()
+}
+
+/// Choice id from `o:{choice_id}` callback payloads.
+pub fn parse_orca_callback(data: &str) -> Option<&str> {
+    data.strip_prefix(ORCA_PREFIX).filter(|id| !id.is_empty())
+}
+
+/// Label of the button carrying `data` on the message the press came from.
+pub fn button_label(markup: &InlineKeyboardMarkup, data: &str) -> Option<String> {
+    markup
+        .inline_keyboard
+        .iter()
+        .flatten()
+        .find(|b| b.callback_data.as_deref() == Some(data))
+        .map(|b| b.text.clone())
+}
+
 pub fn callback_data(ask_id: &str, choice_id: &str) -> String {
     format!("a:{ask_id}:{choice_id}")
 }
@@ -231,6 +268,22 @@ mod tests {
         let clipped = clip(&long);
         assert_eq!(clipped.chars().count(), TEXT_LIMIT + 1);
         assert!(clipped.ends_with('…'));
+    }
+
+    #[test]
+    fn orca_keyboard_round_trip() {
+        let choices = [AskChoice {
+            id: "yes".into(),
+            label: "Confirm".into(),
+        }];
+        let markup = orca_keyboard(&choices);
+        let data = markup.inline_keyboard[0][0].callback_data.clone().unwrap();
+        assert_eq!(data, "o:yes");
+        assert_eq!(parse_orca_callback(&data), Some("yes"));
+        assert_eq!(button_label(&markup, &data).as_deref(), Some("Confirm"));
+        assert_eq!(button_label(&markup, "o:no"), None);
+        assert_eq!(parse_orca_callback("o:"), None);
+        assert_eq!(parse_orca_callback("a:x:y"), None);
     }
 
     #[test]

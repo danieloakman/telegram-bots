@@ -27,6 +27,8 @@ pub struct App {
 
 struct OrcaJob {
     user_id: i64,
+    /// Header `action=` value (`None` for plain messages).
+    action: Option<&'static str>,
     text: String,
 }
 
@@ -111,7 +113,9 @@ impl App {
                 }
                 self.handle_message(*message, state, guest_query_id, i64::from(update.update_id))
             }
-            UpdateContent::CallbackQuery(callback) => self.handle_callback(*callback, state),
+            UpdateContent::CallbackQuery(callback) => {
+                self.handle_callback(*callback, state, i64::from(update.update_id))
+            }
             _ => Ok(()),
         }
     }
@@ -305,6 +309,19 @@ impl App {
             log::info!("orca: skipped message older than daemon start chat_id={chat_id}");
             return;
         }
+        self.queue_orca(chat_id, user_id, None, text, update_id, state);
+    }
+
+    /// Claim the update id, ack, and queue the job on the chat's FIFO so sends never overlap.
+    fn queue_orca(
+        self: &Arc<Self>,
+        chat_id: i64,
+        user_id: i64,
+        action: Option<&'static str>,
+        text: &str,
+        update_id: i64,
+        state: &Arc<Shared>,
+    ) {
         match state.claim_orca_update(update_id) {
             Ok(true) => {}
             Ok(false) => return,
@@ -331,6 +348,7 @@ impl App {
         }
         let job = OrcaJob {
             user_id,
+            action,
             text: text.to_string(),
         };
         let mut queues = self.orca_queues.lock().expect("orca_queues lock");
@@ -350,7 +368,7 @@ impl App {
 
     fn run_orca_job(&self, chat_id: i64, job: OrcaJob, state: &Shared) {
         let Some(orca) = &self.orca else { return };
-        match orca.deliver(state, chat_id, job.user_id, &job.text) {
+        match orca.deliver(state, chat_id, job.user_id, job.action, &job.text) {
             Ok(Notice::None) => log::info!("orca: handed off chat_id={chat_id}"),
             Ok(notice) => {
                 log::warn!("orca: handed off chat_id={chat_id} with {notice:?}");
@@ -374,8 +392,13 @@ impl App {
         self: &Arc<Self>,
         callback: CallbackQuery,
         state: &Arc<Shared>,
+        update_id: i64,
     ) -> Result<(), String> {
         let data = callback.data.clone().unwrap_or_default();
+        if let Some(choice_id) = telegram::parse_orca_callback(&data) {
+            self.route_orca_press(&callback, choice_id, &data, update_id, state);
+            return Ok(());
+        }
         let Some((ask_id, choice_id)) = telegram::parse_choice_callback(&data) else {
             let _ = self.telegram.answer_callback(&callback.id, None);
             self.route_callback(&callback, data, state);
@@ -418,6 +441,65 @@ impl App {
                 .answer_callback(&callback.id, Some("That ask expired."));
         }
         Ok(())
+    }
+
+    /// Hand a press of an Orca button to the Orca bot as a new message in the same chat.
+    /// Same gates as text messages: private chat, explicitly allowed user.
+    fn route_orca_press(
+        self: &Arc<Self>,
+        callback: &CallbackQuery,
+        choice_id: &str,
+        data: &str,
+        update_id: i64,
+        state: &Arc<Shared>,
+    ) {
+        use frankenstein::types::MaybeInaccessibleMessage;
+        let user_id = callback.from.id as i64;
+        let message = match callback.message.as_ref() {
+            Some(MaybeInaccessibleMessage::Message(m)) => Some(m),
+            _ => None,
+        };
+        let allowed = self.orca.is_some()
+            && self.settings.allows_user(Some(callback.from.id))
+            && self.settings.allowed_user_ids.contains(&user_id);
+        let Some(message) = message.filter(|m| allowed && m.chat.type_field == ChatType::Private)
+        else {
+            log::info!("orca: ignored button press from user_id={user_id}");
+            let _ = self
+                .telegram
+                .answer_callback(&callback.id, Some("Not allowed."));
+            return;
+        };
+        let chat_id = message.chat.id;
+        let label = message
+            .reply_markup
+            .as_ref()
+            .and_then(|markup| telegram::button_label(markup, data));
+        let settle = settle_choice_text(choice_id, label.as_deref());
+        let _ = self.telegram.answer_callback(&callback.id, Some(&settle));
+        log::info!("orca: button press chat_id={chat_id} user_id={user_id} id={choice_id}");
+        let target = EditTarget::Chat {
+            chat_id,
+            message_id: message.message_id,
+        };
+        if let Err(err) = self
+            .telegram
+            .edit(&target, &settle, Some(telegram::empty_keyboard()))
+        {
+            log::warn!("failed to settle button message: {err}");
+        }
+        let text = match &label {
+            Some(label) => format!("id={choice_id} label={label}"),
+            None => format!("id={choice_id}"),
+        };
+        self.queue_orca(
+            chat_id,
+            user_id,
+            Some("button-pressed"),
+            &text,
+            update_id,
+            state,
+        );
     }
 
     /// Hand a non-ask button press to `callbackCommand` (off the poll thread).
@@ -588,10 +670,10 @@ impl App {
         } else {
             if let Some(bad) = buttons
                 .iter()
-                .find(|b| b.data.len() > 64 || b.data.starts_with("a:"))
+                .find(|b| b.data.len() > 64 || b.data.starts_with("a:") || b.data.starts_with("o:"))
             {
                 return Err(format!(
-                    "invalid button data {:?} (max 64 bytes, no `a:` prefix)",
+                    "invalid button data {:?} (max 64 bytes, no `a:`/`o:` prefix)",
                     bad.data
                 ));
             }
@@ -610,6 +692,30 @@ impl App {
             }
             None => self.telegram.send(chat_id, text, markup),
         }
+    }
+
+    /// True when free-form messages (and button presses) go to an Orca bot.
+    pub fn orca_enabled(&self) -> bool {
+        self.orca.is_some()
+    }
+
+    /// Orca mode: post the question with buttons and return at once. A press is later
+    /// handed to the Orca bot as a `button-pressed` message in the same chat.
+    pub fn post_choices(
+        &self,
+        chat_id: Option<i64>,
+        text: &str,
+        choices: &[AskChoice],
+    ) -> Result<i32, String> {
+        if let Some(bad) = choices.iter().find(|c| c.id.len() > telegram::ORCA_ID_MAX) {
+            return Err(format!("choice id {:?} too long", bad.id));
+        }
+        let chat_id = match chat_id {
+            Some(id) => id,
+            None => self.primary_chat()?,
+        };
+        self.telegram
+            .send(chat_id, text, Some(telegram::orca_keyboard(choices)))
     }
 
     pub fn ask(&self, state: &Shared, opts: AskOpts<'_>) -> Result<(String, String), String> {
@@ -893,7 +999,7 @@ mod tests {
     fn wait_for_text(dir: &std::path::Path, text: &str) {
         for _ in 0..400 {
             let stdin = std::fs::read_to_string(dir.join("stdin")).unwrap_or_default();
-            let body = crate::orca::build_body("fam", 1, 42, text);
+            let body = crate::orca::build_body("fam", 1, 42, None, text);
             if stdin.contains(&body) {
                 return;
             }
@@ -1049,5 +1155,47 @@ mod tests {
         assert_eq!(settle_choice_text("confirm", Some("Confirm")), "Confirmed.");
         assert_eq!(settle_choice_text("cancel", Some("Cancel")), "Cancelled.");
         assert_eq!(settle_choice_text("dan", Some("Dan")), "Chose: Dan");
+    }
+
+    fn press(user: u64, chat_type: &str, data: &str) -> CallbackQuery {
+        serde_json::from_str(&format!(
+            r#"{{"id":"cb","from":{{"id":{user},"is_bot":false,"first_name":"x"}},"chat_instance":"ci","data":"{data}",
+"message":{{"message_id":5,"date":4102444800,"chat":{{"id":1,"type":"{chat_type}"}},"text":"Go?",
+"reply_markup":{{"inline_keyboard":[[{{"text":"Confirm","callback_data":"o:yes"}}]]}}}}}}"#
+        ))
+        .unwrap()
+    }
+
+    fn wait_for_stdin(dir: &std::path::Path, want: &str) {
+        for _ in 0..400 {
+            if std::fs::read_to_string(dir.join("stdin"))
+                .unwrap_or_default()
+                .contains(want)
+            {
+                return;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        panic!("timed out waiting for {want:?}");
+    }
+
+    #[test]
+    fn orca_button_press_is_handed_off_with_gates() {
+        let dir = temp_case("press");
+        let (app, state) = orca_app(&dir, &dir.join("state"));
+        app.handle_callback(press(7, "private", "o:yes"), &state, 1)
+            .unwrap();
+        app.handle_callback(press(42, "group", "o:yes"), &state, 2)
+            .unwrap();
+        app.handle_callback(press(42, "private", "o:yes"), &state, 3)
+            .unwrap();
+        // Same update id again: deduped.
+        app.handle_callback(press(42, "private", "o:yes"), &state, 3)
+            .unwrap();
+        let body = "[telegram fam chat=1 user=42 action=button-pressed]\nid=yes label=Confirm\n";
+        wait_for_stdin(&dir, body);
+        assert_eq!(send_count(&dir), 1, "stranger, group and duplicate dropped");
+        assert_eq!(state.orca_chat(1).as_deref(), Some("c-new"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

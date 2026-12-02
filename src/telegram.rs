@@ -120,7 +120,7 @@ impl Telegram {
     pub fn answer_callback(&self, callback_id: &str, text: Option<&str>) -> Result<(), String> {
         let params = AnswerCallbackQueryParams::builder()
             .callback_query_id(callback_id)
-            .maybe_text(text.map(str::to_string))
+            .maybe_text(text.map(|t| clip_chars(t, 200)))
             .build();
         self.bot
             .answer_callback_query(&params)
@@ -194,6 +194,11 @@ pub fn data_keyboard(buttons: &[Button]) -> InlineKeyboardMarkup {
         .build()
 }
 
+/// Telegram rejects answerCallbackQuery text over 200 chars.
+fn clip_chars(text: &str, max: usize) -> String {
+    text.chars().take(max).collect()
+}
+
 /// Prefix of callback data on buttons whose presses go to the Orca bot.
 const ORCA_PREFIX: &str = "o:";
 
@@ -256,6 +261,12 @@ fn clip(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clip_chars_is_char_safe() {
+        assert_eq!(clip_chars(&"é".repeat(250), 200).chars().count(), 200);
+        assert_eq!(clip_chars("ok", 200), "ok");
+    }
 
     #[test]
     fn clip_leaves_short_text() {

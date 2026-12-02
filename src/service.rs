@@ -409,6 +409,7 @@ impl App {
             return Ok(());
         }
         let Some((ask_id, choice_id)) = telegram::parse_choice_callback(&data) else {
+            // By design orca and callbackCommand are mutually exclusive (see settings).
             // Raw `post --button` data: Orca instances hand it to the bot like an `o:` press.
             if self.orca.is_some() && !data.is_empty() {
                 log::info!("callback route=orca-raw id={data}");
@@ -479,15 +480,20 @@ impl App {
             Some(MaybeInaccessibleMessage::Message(m)) => Some(m),
             _ => None,
         };
+        // No predates_start gate: presses on pre-restart keyboards still work; the
+        // single-use press claim prevents replays.
         let allowed = self.orca.is_some()
             && self.settings.allows_user(Some(callback.from.id))
             && self.settings.allowed_user_ids.contains(&user_id);
         let Some(message) = message.filter(|m| allowed && m.chat.type_field == ChatType::Private)
         else {
             log::info!("orca: ignored button press from user_id={user_id}");
-            let _ = self
-                .telegram
-                .answer_callback(&callback.id, Some("Not allowed."));
+            let text = if allowed && message.is_none() {
+                "This message is too old for buttons."
+            } else {
+                "Not allowed."
+            };
+            let _ = self.telegram.answer_callback(&callback.id, Some(text));
             return;
         };
         let chat_id = message.chat.id;

@@ -15,6 +15,7 @@ telegram-bots --instance agent daemon
 
 # Fire-and-forget notice
 telegram-bots --instance agent notify --role vuln-monitor "build finished"
+# (`--role` is optional; without it the message is sent as is, no [role] line)
 
 # Block until a Telegram reply (or timeout)
 telegram-bots --instance agent ask --role agent --timeout 600 "Ship it?"
@@ -159,6 +160,18 @@ messages into slash/`defaultCommand`. When false, guest updates are ignored.
 `orca.bot` routes free-form messages to an Orca bot instead of
 `defaultCommand`. Slash commands still run as before.
 
+Private chats and group/supergroup chats are routed. The sender must be in
+`allowedUserIds` (required, fail-closed); other senders are ignored silently.
+In a group the bot answers only when addressed: the message `@mentions` the bot
+(username fetched once via `getMe` and cached; the mention is stripped from the
+handed-off text) or replies to one of the bot's own messages. Other chatter is
+never handed off. Turn off BotFather privacy mode (or make the bot admin) so the
+bot sees group messages. Each group is one Orca chat (keyed by its negative
+chat id); queue, dedupe and fencing are unchanged. The header marks groups:
+`[telegram <inst> chat=<id> user=<sender> group]`. Private headers are
+unchanged. Button presses in groups work for any allowed user (single use) and
+carry the `group` marker; the typing ack also applies in groups.
+
 ```nix
 services.telegram-bots.instances.brown-fam = {
   enable = true;
@@ -176,7 +189,7 @@ services.telegram-bots.instances.brown-fam = {
 
 - Fails closed: needs non-empty `allowedUserIds` (module assertion and daemon
   startup check); mutually exclusive with `defaultCommand`/`callbackCommand`.
-  Only **private** chats from allowed users are routed; groups are ignored.
+  Only messages from allowed users are routed: private chats, and groups when the bot is addressed (see above).
 - Each message runs `orca orchestration send --from telegram-bridge:<instance>
   --to bot:<bot> --type handoff --chat <id|new> --subject "..." --body-file -`
   (argv, no shell; body on stdin). One Orca chat per Telegram chat; the link is
@@ -208,7 +221,7 @@ the daemon socket, like `notify`); the indicator lasts about 5 seconds.
 On an Orca instance, `ask --choice id=Label` posts the question with buttons and
 returns immediately. Button data is stateless (`o:<id>`, `id` max 62 bytes;
 `o:` and `a:` are reserved for `post --button`). A press from an allowed user in a
-private chat:
+private or group chat:
 
 - answers the callback query (stops the spinner),
 - edits the original message to `Confirmed.` / `Cancelled.` / `Chose: <label>` and removes the keyboard,

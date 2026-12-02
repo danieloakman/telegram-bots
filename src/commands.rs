@@ -18,6 +18,15 @@ pub fn split_slash(text: &str) -> Option<(String, String)> {
     Some((name, args.to_string()))
 }
 
+/// The `name` of a `/cmd@name` first word, if any.
+pub fn slash_bot_suffix(text: &str) -> Option<&str> {
+    let first = text.strip_prefix('/')?.split_whitespace().next()?;
+    first
+        .split_once('@')
+        .map(|(_, bot)| bot)
+        .filter(|b| !b.is_empty())
+}
+
 /// Whitespace-split args for argv (simple; no shell quoting).
 pub fn split_args(args: &str) -> Vec<String> {
     args.split_whitespace().map(str::to_string).collect()
@@ -58,6 +67,14 @@ mod tests {
         );
         assert_eq!(split_slash("/help"), Some(("help".into(), "".into())));
         assert_eq!(split_slash("not a slash"), None);
+    }
+
+    #[test]
+    fn slash_bot_suffix_extracts_name() {
+        assert_eq!(slash_bot_suffix("/a@Bot hi"), Some("Bot"));
+        assert_eq!(slash_bot_suffix("/a hi@x"), None);
+        assert_eq!(slash_bot_suffix("/a"), None);
+        assert_eq!(slash_bot_suffix("plain@x"), None);
     }
 
     #[test]

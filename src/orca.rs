@@ -230,7 +230,7 @@ fn is_missing_chat_error(err: &str) -> bool {
 /// for a header or contains a code fence is wrapped in a longer backtick fence.
 /// `action` (e.g. `button-pressed`) is added to the header; plain messages have none.
 /// `group` marks a group chat, where `user` is the sender.
-/// `guest_query_id` marks a guest query (`guest=<id>`): reply with `--guest-query-id`.
+/// `guest_query_id` marks a guest query (`guest guest_query_id=<id>`): reply with `--guest-query-id`.
 pub fn build_body(
     instance: &str,
     chat_id: i64,
@@ -242,7 +242,7 @@ pub fn build_body(
 ) -> String {
     let group = if group { " group" } else { "" };
     let guest = guest_query_id
-        .map(|q| format!(" guest={q}"))
+        .map(|q| format!(" guest guest_query_id={q}"))
         .unwrap_or_default();
     let action = action.map(|a| format!(" action={a}")).unwrap_or_default();
     let header =
@@ -416,7 +416,7 @@ while [ $# -gt 0 ]; do
 done
 cat > "$D/stdin"
 if [ -f "$D/slow" ]; then sleep 5; fi
-if [ -f "$D/slow-guest" ] && grep -q ' guest=' "$D/stdin"; then sleep 5; fi
+if [ -f "$D/slow-guest" ] && grep -q ' guest ' "$D/stdin"; then sleep 5; fi
 if [ -f "$D/fail" ]; then echo boom >&2; exit 3; fi
 if [ -f "$D/missing" ] && echo "$ARGS" | grep -q -- "--chat $(cat "$D/missing") "; then
   echo "error: runtime_error: BrownFam has no chat $(cat "$D/missing"), so pick one" >&2; exit 1
@@ -740,7 +740,7 @@ cat "$D/send.json"
     fn body_header_marks_guest_query() {
         assert_eq!(
             build_body("fam", -9, 2, false, None, Some("q-1"), "hi"),
-            "[telegram fam chat=-9 user=2 guest=q-1]\nhi\n"
+            "[telegram fam chat=-9 user=2 guest guest_query_id=q-1]\nhi\n"
         );
     }
 

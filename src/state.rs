@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
@@ -67,6 +67,8 @@ pub struct Shared {
     waiters: Mutex<HashMap<String, Arc<AskWaiter>>>,
     /// Guest query ids already answered (answerGuestQuery is one-shot); oldest first, persisted.
     consumed_guest_queries: Mutex<Vec<String>>,
+    /// Chat ids seen as guest chats (bot not a member); cleared by a normal message there.
+    guest_chats: Mutex<HashSet<i64>>,
 }
 
 /// Write via a temp file in the same dir, fsync, then rename, so readers never see a torn file.
@@ -185,6 +187,7 @@ impl Shared {
             pending: Mutex::new(HashMap::new()),
             waiters: Mutex::new(HashMap::new()),
             consumed_guest_queries: Mutex::new(load_guest_queries(dir)),
+            guest_chats: Mutex::new(HashSet::new()),
         }))
     }
 
@@ -279,6 +282,23 @@ impl Shared {
         .map_err(|err| format!("writing orca-last-update: {err}"))?;
         *last = Some(update_id);
         Ok(true)
+    }
+
+    /// Record whether `chat_id` is a guest chat (the bot cannot send to it).
+    pub fn set_guest_chat(&self, chat_id: i64, guest: bool) {
+        let mut chats = self.guest_chats.lock().expect("guest_chats lock");
+        if guest {
+            chats.insert(chat_id);
+        } else {
+            chats.remove(&chat_id);
+        }
+    }
+
+    pub fn is_guest_chat(&self, chat_id: i64) -> bool {
+        self.guest_chats
+            .lock()
+            .expect("guest_chats lock")
+            .contains(&chat_id)
     }
 
     /// Ok(true) the first time `guest_query_id` is seen (caller should answerGuestQuery);
@@ -608,6 +628,18 @@ mod tests {
         let _ = state.register_ask(choice);
         let _ = state.register_ask(sample_ask("text", 10));
         assert_eq!(state.latest_ask_id().as_deref(), Some("text"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn guest_chat_tracking() {
+        let dir = temp_dir();
+        let state = Shared::load(&dir).unwrap();
+        assert!(!state.is_guest_chat(5));
+        state.set_guest_chat(5, true);
+        assert!(state.is_guest_chat(5));
+        state.set_guest_chat(5, false);
+        assert!(!state.is_guest_chat(5));
         let _ = fs::remove_dir_all(&dir);
     }
 

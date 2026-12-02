@@ -180,7 +180,7 @@ When an allowed user `@mentions` the bot in a chat it is not a member of
 `allowedUserIds` (other senders are dropped with an INFO log; so are forwards
 and messages without a usable query id). `allowedChatIds` is not applied (the
 chat is foreign); the sender is the gate. The header is
-`[telegram <inst> chat=<guest chat id> user=<sender> guest=<guest_query_id>]`;
+`[telegram <inst> chat=<guest chat id> user=<sender> guest guest_query_id=<guest_query_id>]`;
 the bot mention is stripped. All guest queries share one Orca chat (subject
 `Telegram guest <nonce>`, key `0` in `orca-chats.json`), because a guest chat id
 may coincide with an unrelated chat the bot is in. Queue, dedupe and fencing are
@@ -197,6 +197,11 @@ persisted in `guest-answered`, newest 1000 kept); `post --edit-message-id`,
 `--button` and `ask --choice` are rejected with a guest id. Guest turns have
 their own queue, so a slow one never delays private or group chats. If the handoff to Orca itself fails, the error is sent as the
 guest answer.
+
+`guest_query_id` is not the chat id: a normal `notify`/`post`/`ask --chat-id` to a
+chat that last spoke as a guest chat fails with a hint to use `--guest-query-id`
+instead of Telegram's `Forbidden: bot can't initiate conversation with a user`
+(tracked in memory; a normal message from that chat clears it).
 
 ```nix
 services.telegram-bots.instances.brown-fam = {

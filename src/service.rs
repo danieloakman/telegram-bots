@@ -47,6 +47,18 @@ struct OrcaJob {
     text: String,
 }
 
+/// Refuse a normal send to a chat that last spoke as a guest chat: Telegram would answer
+/// "Forbidden: bot can't initiate conversation with a user".
+fn reject_guest_chat(state: &Shared, chat_id: i64) -> Result<(), String> {
+    if state.is_guest_chat(chat_id) {
+        return Err(format!(
+            "chat {chat_id} is a guest chat; the bot cannot send there. Reply with \
+             --guest-query-id <id> (the guest_query_id from the message header, not the chat id)"
+        ));
+    }
+    Ok(())
+}
+
 const GUEST_BUTTONS_ERR: &str = "guest replies cannot have buttons (ask --choice)";
 
 /// Options for a blocking ask (free-text or inline-keyboard choices).
@@ -176,6 +188,9 @@ impl App {
         update_id: i64,
     ) -> Result<(), String> {
         let chat_id = message.chat.id;
+        if guest_query_id.is_none() {
+            state.set_guest_chat(chat_id, false);
+        }
         // Orca guest queries come from chats the bot is not in; the allowed user is the gate.
         let orca_guest = self.orca.is_some() && guest_query_id.is_some();
         if !orca_guest
@@ -188,6 +203,9 @@ impl App {
         if !self.settings.allows_user(user_id) {
             log::info!("ignored message from disallowed user_id={user_id:?}");
             return Ok(());
+        }
+        if guest_query_id.is_some() {
+            state.set_guest_chat(chat_id, true);
         }
         if self.orca.is_some() && !orca_guest && !self.group_message_permitted(&message, user_id) {
             return Ok(());
@@ -921,6 +939,7 @@ impl App {
             Some(id) => id,
             None => self.primary_chat()?,
         };
+        reject_guest_chat(state, chat_id)?;
         self.telegram.send(chat_id, &body, None).map(Some)
     }
 
@@ -961,6 +980,7 @@ impl App {
             Some(id) => id,
             None => self.primary_chat()?,
         };
+        reject_guest_chat(state, chat_id)?;
         let markup = if buttons.is_empty() {
             None
         } else {
@@ -999,6 +1019,7 @@ impl App {
     /// handed to the Orca bot as a `button-pressed` message in the same chat.
     pub fn post_choices(
         &self,
+        state: &Shared,
         chat_id: Option<i64>,
         text: &str,
         choices: &[AskChoice],
@@ -1010,6 +1031,7 @@ impl App {
             Some(id) => id,
             None => self.primary_chat()?,
         };
+        reject_guest_chat(state, chat_id)?;
         self.telegram
             .send(chat_id, text, Some(telegram::orca_keyboard(choices)))
     }
@@ -1025,6 +1047,9 @@ impl App {
             Some(id) => id,
             None => self.primary_chat()?,
         };
+        if opts.guest_query_id.is_none() {
+            reject_guest_chat(state, chat_id)?;
+        }
         let markup = if has_choices {
             Some(telegram::choice_keyboard(&ask_id, opts.choices))
         } else {
@@ -1253,6 +1278,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn guest_chat_send_is_rejected_with_hint() {
+        let dir = std::env::temp_dir().join(format!("tb-gc-{}", short_id()));
+        let state = Shared::load(&dir).unwrap();
+        assert!(reject_guest_chat(&state, 7).is_ok());
+        state.set_guest_chat(7, true);
+        let err = reject_guest_chat(&state, 7).unwrap_err();
+        assert!(err.contains("--guest-query-id"), "{err}");
+        state.set_guest_chat(7, false);
+        assert!(reject_guest_chat(&state, 7).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn format_message_notice() {
         assert_eq!(
             format_message(Some("vuln-monitor"), "build finished", None, false),
@@ -1397,7 +1435,10 @@ mod tests {
             1,
             &state,
         );
-        wait_for_stdin(&dir, "[telegram fam chat=1 user=42 guest=gq-1]\nhi there\n");
+        wait_for_stdin(
+            &dir,
+            "[telegram fam chat=1 user=42 guest guest_query_id=gq-1]\nhi there\n",
+        );
         assert_eq!(
             state.orca_chat(crate::orca::GUEST_KEY).as_deref(),
             Some("c-new")
@@ -1412,7 +1453,7 @@ mod tests {
         );
         app.route_orca(&fwd, "fwd", Some(42), Some("gq-2"), 3, &state);
         app.route_orca(&guest, "sentinel", Some(42), Some("gq-3"), 4, &state);
-        wait_for_stdin(&dir, "guest=gq-3]\nsentinel\n");
+        wait_for_stdin(&dir, "guest guest_query_id=gq-3]\nsentinel\n");
         assert_eq!(send_count(&dir), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }

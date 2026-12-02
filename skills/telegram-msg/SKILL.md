@@ -1,6 +1,6 @@
 ---
 name: telegram-msg
-description: Handle messages relayed from Telegram. Use when a message's first line starts with "[telegram " (format `[telegram <instance> chat=<id> user=<id>]`, plus ` group` for group chats, or ` guest=<query id>` for guest queries), and for how to reply to the sender.
+description: Handle messages relayed from Telegram. Use when a message's first line starts with "[telegram " (format `[telegram <instance> chat=<id> user=<id>]`, plus ` group` for group chats, or ` guest guest_query_id=<id>` for guest queries), and for how to reply to the sender.
 ---
 
 # Telegram message
@@ -26,11 +26,13 @@ telegram-bots --instance <instance> post --chat-id <chat_id> "<reply>"
 
 ## Guest queries
 
-If the header has `guest=<query id>` (`[telegram <instance> chat=<chat_id> user=<user_id> guest=<query id>]`), the user @mentioned the bot in a chat the bot is not a member of (Telegram guest mode); `chat` is that foreign chat. You cannot post there; the only way to answer is the query id:
+If the header has `guest guest_query_id=<id>` (`[telegram <instance> chat=<chat_id> user=<user_id> guest guest_query_id=<id>]`), the user @mentioned the bot in a chat the bot is not a member of (Telegram guest mode); `chat` is that foreign chat. You cannot post there; the only way to answer is the `guest_query_id` value (NOT the `chat` value, NOT a message id):
 
 ```sh
-telegram-bots --instance <instance> notify --guest-query-id <query id> "<reply>"
+telegram-bots --instance <instance> notify --guest-query-id <id> "<reply>"
 ```
+
+`notify --chat-id <chat_id>` to a guest chat fails with `Forbidden: bot can't initiate conversation with a user`; if you see that, you used the chat id.
 
 - One reply per query: a second `notify`/`post` with the same id fails. Put the whole answer in one message; no status message, no later edit.
 - No buttons (`ask --choice`) and no `post --edit-message-id`; they are rejected for guest replies.

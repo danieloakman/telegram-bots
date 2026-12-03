@@ -286,7 +286,7 @@ pub fn describe(saved: &Saved) -> String {
         .attachment
         .mime
         .as_deref()
-        .filter(|m| m.chars().all(|c| c.is_ascii_graphic()))
+        .filter(|m| valid_mime(m))
         .map(|m| format!(" {m}"))
         .unwrap_or_default();
     format!(
@@ -294,6 +294,17 @@ pub fn describe(saved: &Saved) -> String {
         saved.attachment.kind,
         compact_size(saved.size)
     )
+}
+
+/// `type/subtype` made of RFC 6838 token characters only, so a sender-chosen mime cannot
+/// contain header syntax (`] [ = "` or spaces).
+fn valid_mime(m: &str) -> bool {
+    let token = |t: &str| {
+        !t.is_empty()
+            && t.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "!#$&^_.+-".contains(c))
+    };
+    m.split_once('/').is_some_and(|(a, b)| token(a) && token(b))
 }
 
 fn compact_size(bytes: u64) -> String {
@@ -415,6 +426,12 @@ mod tests {
         saved.path = PathBuf::from("/s/photo.jpg");
         saved.attachment.kind = "photo";
         assert_eq!(describe(&saved), "photo=/s/photo.jpg application/pdf 1KB");
+        assert!(valid_mime("image/svg+xml") && valid_mime("application/vnd.a-b_c"));
+        for bad in [
+            "a/b]", "a b/c", "a/b/c", "/b", "a/", "a=b/c", "a/\"b", "plain",
+        ] {
+            assert!(!valid_mime(bad), "{bad}");
+        }
         assert_eq!(compact_size(77 * 1024), "77KB");
         assert_eq!(compact_size(3 * 1024 * 1024 / 2), "1.5MB");
     }

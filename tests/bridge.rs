@@ -233,7 +233,7 @@ fn stranger_reply_to_bot_in_group_is_ignored() {
 
 #[test]
 fn typing_is_refreshed_until_the_reply_is_posted() {
-    let b = Bridge::start_ack(true, &[], "typing", |_| {});
+    let b = Bridge::start_ack(true, &[], "typing", &[], |_| {});
     b.tg.say(GROUP_CHAT, ALLOWED, &format!("@{BOT_USERNAME} hi"));
     b.wait_handoffs(1);
     let calls = b.tg.wait_calls("sendChatAction", 3);
@@ -248,5 +248,42 @@ fn typing_is_refreshed_until_the_reply_is_posted() {
         b.tg.calls("sendChatAction").len(),
         after,
         "typing kept going after reply"
+    );
+}
+
+#[test]
+fn typing_stops_at_the_cap() {
+    let env = [
+        ("TELEGRAM_BOTS_TYPING_REFRESH_MS", "100"),
+        ("TELEGRAM_BOTS_TYPING_CAP_MS", "700"),
+    ];
+    let b = Bridge::start_ack(true, &[], "typing", &env, |_| {});
+    b.tg.say(DM_CHAT, ALLOWED, "hi");
+    b.wait_handoffs(1);
+    b.tg.wait_calls("sendChatAction", 3);
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    let n = b.tg.calls("sendChatAction").len();
+    assert!(n <= 10, "cap not applied: {n}");
+    std::thread::sleep(std::time::Duration::from_millis(800));
+    assert_eq!(
+        b.tg.calls("sendChatAction").len(),
+        n,
+        "kept going past the cap"
+    );
+}
+
+#[test]
+fn typing_stops_when_a_refresh_fails() {
+    let env = [("TELEGRAM_BOTS_TYPING_REFRESH_MS", "100")];
+    let b = Bridge::start_ack(true, &[], "typing", &env, |_| {});
+    b.tg.fail_chat_actions();
+    b.tg.say(DM_CHAT, ALLOWED, "hi");
+    b.wait_handoffs(1);
+    b.tg.wait_calls("sendChatAction", 1);
+    std::thread::sleep(std::time::Duration::from_millis(800));
+    assert_eq!(
+        b.tg.calls("sendChatAction").len(),
+        1,
+        "retried after failure"
     );
 }

@@ -32,6 +32,8 @@ struct Inner {
     files: HashMap<String, (Vec<u8>, bool)>,
     /// file_ids whose bytes were actually fetched from the file endpoint.
     downloads: Vec<String>,
+    /// Make sendChatAction fail (ok:false).
+    fail_chat_action: bool,
 }
 
 /// In-process Bot API: serves getUpdates/getMe/send*/edit*/answer*, records every call.
@@ -148,7 +150,14 @@ impl FakeTelegram {
             }
             let method = path.rsplit('/').next().unwrap_or("").to_string();
             let reply = self.handle(&method, params);
-            let out = json!({"ok": true, "result": reply}).to_string();
+            let failing =
+                method == "sendChatAction" && self.inner.0.lock().unwrap().fail_chat_action;
+            let out = if failing {
+                json!({"ok": false, "error_code": 400, "description": "Bad Request: nope"})
+            } else {
+                json!({"ok": true, "result": reply})
+            }
+            .to_string();
             let resp = format!(
                 "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{out}",
                 out.len()
@@ -357,6 +366,10 @@ impl FakeTelegram {
             .expect("known bot message")
     }
 
+    pub fn fail_chat_actions(&self) {
+        self.inner.0.lock().unwrap().fail_chat_action = true;
+    }
+
     /// All recorded calls to `method`, oldest first.
     pub fn calls(&self, method: &str) -> Vec<Value> {
         self.inner
@@ -474,7 +487,7 @@ impl Bridge {
 
     /// Like `start_seeded`, with extra `orca.sendDirs`.
     pub fn start_full(guest_mode: bool, send_dirs: &[&Path], seed: impl FnOnce(&Path)) -> Self {
-        Self::start_ack(guest_mode, send_dirs, "none", seed)
+        Self::start_ack(guest_mode, send_dirs, "none", &[], seed)
     }
 
     /// Like `start_full`, with `orca.ack` set (`"typing"` shows the typing indicator).
@@ -482,6 +495,7 @@ impl Bridge {
         guest_mode: bool,
         send_dirs: &[&Path],
         ack: &str,
+        env: &[(&str, &str)],
         seed: impl FnOnce(&Path),
     ) -> Self {
         let tg = FakeTelegram::start();
@@ -507,6 +521,7 @@ impl Bridge {
             .env("TELEGRAM_BOTS_SOCKET", dir.join("sock"))
             .env("TELEGRAM_BOTS_ORCA_CLI", shared_orca())
             .env("FAKE_ORCA_DIR", &dir)
+            .envs(env.iter().copied())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()

@@ -3,6 +3,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -33,6 +34,18 @@ pub struct App {
     albums: Mutex<HashMap<(i64, String), Album>>,
     /// Chats with a running typing refresher, mapped to the run's token (see `typing_start`).
     typing: Mutex<HashMap<i64, u64>>,
+    /// Refresh interval and cap (defaults `TYPING_REFRESH`/`TYPING_CAP`; env override for tests).
+    typing_timing: (Duration, Duration),
+}
+
+/// Source of typing-run tokens; never reused, so a stale refresher can never match a new run.
+static TYPING_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+fn env_ms(name: &str, default: Duration) -> Duration {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map_or(default, Duration::from_millis)
 }
 
 /// Telegram drops a typing indicator after ~5 s; refresh a bit sooner.
@@ -129,6 +142,10 @@ impl App {
             bot_identity: Mutex::new(IdentityCache::default()),
             albums: Mutex::new(HashMap::new()),
             typing: Mutex::new(HashMap::new()),
+            typing_timing: (
+                env_ms("TELEGRAM_BOTS_TYPING_REFRESH_MS", TYPING_REFRESH),
+                env_ms("TELEGRAM_BOTS_TYPING_CAP_MS", TYPING_CAP),
+            ),
         }
     }
 
@@ -137,26 +154,27 @@ impl App {
     fn typing_start(self: &Arc<Self>, chat_id: i64) {
         let token = {
             let mut map = self.typing.lock().expect("typing lock");
-            let token = map.get(&chat_id).map_or(1, |t| t + 1);
+            let token = TYPING_TOKEN.fetch_add(1, Ordering::Relaxed);
             map.insert(chat_id, token);
             token
         };
         let app = Arc::clone(self);
         thread::spawn(move || {
+            let (refresh, cap) = app.typing_timing;
             let started = Instant::now();
             loop {
                 if let Err(err) = app.telegram.typing(chat_id) {
                     log::warn!("orca: typing failed chat_id={chat_id}: {err}");
                     break;
                 }
-                let wake = Instant::now() + TYPING_REFRESH;
+                let wake = Instant::now() + refresh;
                 while Instant::now() < wake {
                     thread::sleep(Duration::from_millis(100));
                     if app.typing.lock().expect("typing lock").get(&chat_id) != Some(&token) {
                         return;
                     }
                 }
-                if started.elapsed() >= TYPING_CAP {
+                if started.elapsed() >= cap {
                     break;
                 }
             }
@@ -971,10 +989,11 @@ impl App {
             return None;
         }
         let block = lines.join("\n");
-        let text = match (job.text.is_empty(), block.is_empty()) {
-            (_, true) => job.text.clone(),
+        let caption = files::neutralize_caption(&job.text);
+        let text = match (caption.is_empty(), block.is_empty()) {
+            (_, true) => caption,
             (true, false) => block,
-            (false, false) => format!("{}\n\n{block}", files::neutralize_caption(&job.text)),
+            (false, false) => format!("{caption}\n\n{block}"),
         };
         Some((tokens, text))
     }

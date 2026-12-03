@@ -83,6 +83,7 @@ impl Orca {
     ///
     /// Guest queries (`guest_query_id` set) all share one Orca chat keyed `GUEST_KEY`, since a
     /// guest chat id may coincide with an unrelated chat the bot is in.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn deliver(
         &self,
@@ -94,13 +95,39 @@ impl Orca {
         guest_query_id: Option<&str>,
         text: &str,
     ) -> Result<Notice, String> {
-        let body = build_body(
+        self.deliver_with_files(
+            state,
+            chat_id,
+            user_id,
+            group,
+            action,
+            guest_query_id,
+            &[],
+            text,
+        )
+    }
+
+    /// Like `deliver`; `files` are header tokens from `files::describe` (`photo=/p image/jpeg 1KB`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn deliver_with_files(
+        &self,
+        state: &Shared,
+        chat_id: i64,
+        user_id: i64,
+        group: bool,
+        action: Option<&str>,
+        guest_query_id: Option<&str>,
+        files: &[String],
+        text: &str,
+    ) -> Result<Notice, String> {
+        let body = build_body_with_files(
             &self.instance,
             chat_id,
             user_id,
             group,
             action,
             guest_query_id,
+            files,
             text,
         );
         let chat_id = if guest_query_id.is_some() {
@@ -231,6 +258,7 @@ fn is_missing_chat_error(err: &str) -> bool {
 /// `action` (e.g. `button-pressed`) is added to the header; plain messages have none.
 /// `group` marks a group chat, where `user` is the sender.
 /// `guest_query_id` marks a guest query (`guest guest_query_id=<id>`): reply with `--guest-query-id`.
+#[cfg(test)]
 pub fn build_body(
     instance: &str,
     chat_id: i64,
@@ -240,13 +268,38 @@ pub fn build_body(
     guest_query_id: Option<&str>,
     text: &str,
 ) -> String {
+    build_body_with_files(
+        instance,
+        chat_id,
+        user_id,
+        group,
+        action,
+        guest_query_id,
+        &[],
+        text,
+    )
+}
+
+/// `build_body` with attachment tokens (`photo=/path image/jpeg 77KB`) in the header.
+#[allow(clippy::too_many_arguments)]
+pub fn build_body_with_files(
+    instance: &str,
+    chat_id: i64,
+    user_id: i64,
+    group: bool,
+    action: Option<&str>,
+    guest_query_id: Option<&str>,
+    files: &[String],
+    text: &str,
+) -> String {
+    let files: String = files.iter().map(|f| format!(" {f}")).collect();
     let group = if group { " group" } else { "" };
     let guest = guest_query_id
         .map(|q| format!(" guest guest_query_id={q}"))
         .unwrap_or_default();
     let action = action.map(|a| format!(" action={a}")).unwrap_or_default();
     let header =
-        format!("[telegram {instance} chat={chat_id} user={user_id}{group}{guest}{action}]");
+        format!("[telegram {instance} chat={chat_id} user={user_id}{group}{guest}{action}{files}]");
     if needs_fence(text) {
         let fence = fence_for(text);
         format!("{header}\n{fence}text\n{text}\n{fence}\n")

@@ -9,12 +9,38 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
+/// Attachments from the `[telegram ...]` header as `{kind, path, mime, size}` (`size` is the
+/// compact text, e.g. `9KB`). Tokens look like `kind=path [mime] size`; a path with spaces
+/// is JSON-quoted.
 fn attachments(handoff: &str) -> Vec<Value> {
-    handoff
-        .lines()
-        .filter_map(|l| l.strip_prefix("attachment: "))
-        .map(|l| serde_json::from_str(l).expect("attachment json"))
-        .collect()
+    let header = handoff.lines().next().expect("header");
+    let header = header.strip_suffix(']').expect("header ends with ]");
+    let mut out = Vec::new();
+    let mut words = header.split(' ');
+    while let Some(w) = words.next() {
+        let Some((kind, rest)) = w.split_once('=') else {
+            continue;
+        };
+        if !["document", "photo", "video", "audio", "voice", "animation"].contains(&kind) {
+            continue;
+        }
+        let mut path = rest.to_string();
+        if path.starts_with('"') {
+            while path.len() < 2 || !path.ends_with('"') {
+                path.push(' ');
+                path.push_str(words.next().expect("closing quote"));
+            }
+            path = serde_json::from_str(&path).expect("quoted path");
+        }
+        let mut next = words.next().expect("size or mime");
+        let mut mime = None;
+        if next.contains('/') {
+            mime = Some(next);
+            next = words.next().expect("size");
+        }
+        out.push(json!({"kind": kind, "path": path, "mime": mime, "size": next}));
+    }
+    out
 }
 
 fn doc(id: &str, name: &str, size: Option<u64>) -> Value {
@@ -55,16 +81,18 @@ fn dm_pdf_and_photo_are_delivered_with_caption_and_metadata() {
     let h = b.wait_handoffs(2);
 
     assert!(
-        h[0].starts_with("[telegram fam chat=42 user=42]\nsee this\n"),
+        h[0].starts_with("[telegram fam chat=42 user=42 document=")
+            && h[0].contains("]\nsee this\n")
+            && !h[0].contains("attachment:"),
         "{}",
         h[0]
     );
     let a = attachments(&h[0]);
     assert_eq!(a.len(), 1);
     assert_eq!(a[0]["kind"], "document");
-    assert_eq!(a[0]["name"], "report.pdf");
     assert_eq!(a[0]["mime"], "application/pdf");
-    assert_eq!(a[0]["size"], 9);
+    assert_eq!(a[0]["size"], "1KB");
+    assert!(a[0]["path"].as_str().unwrap().ends_with("/report.pdf"));
     let path = a[0]["path"].as_str().unwrap();
     assert!(path.starts_with(b.state_dir().join("attachments").to_str().unwrap()));
     assert_eq!(fs::read(path).unwrap(), b"%PDF-fake");
@@ -112,7 +140,8 @@ fn group_files_need_mention_or_reply() {
     let h = b.settled_handoffs(Via::Group);
     assert_eq!(h.len(), 1, "{h:?}");
     assert!(
-        h[0].starts_with("[telegram fam chat=-100 user=42 group]\nread this\n"),
+        h[0].starts_with("[telegram fam chat=-100 user=42 group document=")
+            && h[0].contains("]\nread this\n"),
         "{}",
         h[0]
     );
@@ -432,7 +461,8 @@ fn guest_query_with_file_is_delivered() {
     );
     let h = b.wait_handoffs(1);
     assert!(
-        h[0].starts_with("[telegram fam chat=555 user=42 guest guest_query_id=gq1]\nlook\n"),
+        h[0].starts_with("[telegram fam chat=555 user=42 guest guest_query_id=gq1 document=")
+            && h[0].contains("]\nlook\n"),
         "{}",
         h[0]
     );

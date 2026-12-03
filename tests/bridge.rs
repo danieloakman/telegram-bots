@@ -230,3 +230,23 @@ fn stranger_reply_to_bot_in_group_is_ignored() {
     b.tg.reply_to_bot(GROUP_CHAT, STRANGER, "hi bot", id);
     assert!(b.settled_handoffs(Via::Group).is_empty());
 }
+
+#[test]
+fn typing_is_refreshed_until_the_reply_is_posted() {
+    let b = Bridge::start_ack(true, &[], "typing", |_| {});
+    b.tg.say(GROUP_CHAT, ALLOWED, &format!("@{BOT_USERNAME} hi"));
+    b.wait_handoffs(1);
+    let calls = b.tg.wait_calls("sendChatAction", 3);
+    assert_eq!(calls[0]["chat_id"], GROUP_CHAT);
+    assert_eq!(calls[0]["action"], "typing");
+
+    b.cli(&["post", "--chat-id=-100", "done"]);
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    let after = b.tg.calls("sendChatAction").len();
+    std::thread::sleep(std::time::Duration::from_secs(5));
+    assert_eq!(
+        b.tg.calls("sendChatAction").len(),
+        after,
+        "typing kept going after reply"
+    );
+}

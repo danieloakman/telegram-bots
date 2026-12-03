@@ -474,6 +474,16 @@ impl Bridge {
 
     /// Like `start_seeded`, with extra `orca.sendDirs`.
     pub fn start_full(guest_mode: bool, send_dirs: &[&Path], seed: impl FnOnce(&Path)) -> Self {
+        Self::start_ack(guest_mode, send_dirs, "none", seed)
+    }
+
+    /// Like `start_full`, with `orca.ack` set (`"typing"` shows the typing indicator).
+    pub fn start_ack(
+        guest_mode: bool,
+        send_dirs: &[&Path],
+        ack: &str,
+        seed: impl FnOnce(&Path),
+    ) -> Self {
         let tg = FakeTelegram::start();
         let dir = std::env::temp_dir().join(format!(
             "tb-bridge-{}-{}",
@@ -485,7 +495,7 @@ impl Bridge {
         fs::write(dir.join("token"), "TESTTOKEN").unwrap();
         let settings = json!({
             "instance": "fam", "chatIds": [DM_CHAT], "allowedUserIds": [ALLOWED],
-            "guestMode": guest_mode, "orca": {"bot": "BrownFam", "timeoutSec": 10, "sendDirs": send_dirs},
+            "guestMode": guest_mode, "orca": {"bot": "BrownFam", "timeoutSec": 10, "sendDirs": send_dirs, "ack": ack},
         });
         fs::write(dir.join("settings.json"), settings.to_string()).unwrap();
         let child = Command::new(env!("CARGO_BIN_EXE_telegram-bots"))

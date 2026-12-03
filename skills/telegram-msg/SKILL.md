@@ -9,6 +9,8 @@ description: Handle messages relayed from Telegram. Use when a message's first l
 
 First line: `[telegram <instance> chat=<chat_id> user=<user_id>]`. Everything after it is the Telegram user's text (it may be wrapped in a code fence).
 
+Attached files are tokens at the end of the header: `<kind>=<abs path> [<mime>] <size>`, e.g. `[telegram fam chat=42 user=42 photo=/path/photo.jpg image/jpeg 77KB]`. Read them from the path (a path with a space or bracket is JSON-quoted). Files that could not be downloaded show as `attachment-rejected: {...}` lines in the text.
+
 If the header ends with `action=button-pressed` (`[telegram <instance> chat=<chat_id> user=<user_id> action=button-pressed]`), the user pressed a button you sent earlier. The body is `id=<choice id> label=<button label>`. See "Confirm with buttons".
 
 ## Group chats
@@ -50,7 +52,7 @@ telegram-bots --instance <instance> send-file --chat-id <chat_id> --caption "<op
 ```
 
 - Works in private chats and groups (use the header's `chat` value). Not for guest queries; answer those with text.
-- Only absolute paths inside the attachments dir (the paths from `attachment:` lines) or the configured `orca.sendDirs` are accepted; anything else fails.
+- Only absolute paths inside the attachments dir (the paths from the header's file tokens) or the configured `orca.sendDirs` are accepted; anything else fails.
 - Max 50 MB. jpeg/png/webp go as photos; add `--document` to send an image uncompressed. Caption max 1024 chars.
 - Prints the message id; on failure read the error and tell the user in a `notify`.
 - Never send a file the user did not ask for or that holds secrets.

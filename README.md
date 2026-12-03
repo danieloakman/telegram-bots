@@ -217,6 +217,7 @@ services.telegram-bots.instances.brown-fam = {
     # package = pkgs.orca;    # optional; default: `orca` on PATH
     # timeoutSec = 30;        # per Orca CLI call
     # ack = "typing";         # "none" (default) | "typing"
+    # sendDirs = [ "/home/me/Sync/imgs" ];  # extra dirs `send-file` may read
   };
 };
 ```
@@ -285,7 +286,7 @@ uploads a file (prints the message id). The Orca bot runs it as a reply, like `n
 separate attachment field on Orca replies, so this CLI is the hook.
 
 - Same chat as the request: pass the header's `chat=<id>` (group ids are negative; `--chat-id -100…` works). Threads/topics are not supported by the bridge.
-- Safety: the path must be absolute and, after resolving `..` and symlinks, inside `<state dir>/attachments` or a directory in `orca.sendDirs` (settings.json key, array of absolute paths; not yet exposed by the Nix module). Anything else is refused, so a prompt-injected bot cannot exfiltrate other files.
+- Safety: the path must be absolute and, after resolving `..` and symlinks, inside `<state dir>/attachments` or a directory in `orca.sendDirs` (settings.json key, array of absolute paths; Nix: `orca.sendDirs`). Anything else is refused, so a prompt-injected bot cannot exfiltrate other files.
 - `--chat-id` must be a configured `chatIds`/`allowedChatIds` entry or a chat already linked to the Orca bot; others are refused. The file is opened first (no final symlink) and checked on the handle, so swapping the path afterwards cannot change what is sent. At daemon start, a `sendDirs` entry that equals or contains the state dir, token file or settings file (or is relative) aborts startup.
 - Limits: regular, non-empty file, at most 50 MB (Bot API upload limit; clear error otherwise). Caption is cut to 1024 chars.
 - jpeg/png/webp up to 10 MB are sent as photos (by extension); everything else, larger images, or `--document`, as documents.

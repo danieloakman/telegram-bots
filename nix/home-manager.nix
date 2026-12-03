@@ -161,6 +161,17 @@ let
           "typing" sends a Telegram typing indicator (best effort).
         '';
       };
+      sendDirs = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        example = [ "/home/me/Sync/imgs" ];
+        description = ''
+          Extra absolute directories `telegram-bots send-file` may upload from,
+          besides the instance's attachments dir. The daemon refuses to start
+          if an entry is relative, missing, or equals/contains the state dir,
+          token file or settings file.
+        '';
+      };
     };
   };
 
@@ -256,6 +267,7 @@ let
         bot = inst.orca.bot;
         timeoutSec = inst.orca.timeoutSec;
         ack = inst.orca.ack;
+        sendDirs = inst.orca.sendDirs;
         cli = if inst.orca.package != null then lib.getExe inst.orca.package else null;
       } else null;
     commands = lib.mapAttrs (_: cmd: {

@@ -29,6 +29,9 @@ telegram-bots --instance agent ask \
 telegram-bots --instance agent post --button "Undo=u:abc123" "Logged."
 telegram-bots --instance agent post --edit-message-id 42 "Done." # clears buttons
 
+# Upload a file (photo for jpeg/png/webp, else document); prints message id
+telegram-bots --instance agent send-file --chat-id 123456789 --caption "Q3" /path/report.pdf
+
 # Override destination chat (default: settings chatIds[0])
 telegram-bots --instance agent ask --chat-id 123456789 "Ping?"
 
@@ -274,7 +277,19 @@ text.
   API server (up to 2 GB) is not supported.
 - Per message: at most 60 MB and 120 s of downloads; further files are rejected with a note. Caption lines starting with `attachment` get a leading backslash so they cannot pose as file entries.
 - Directories older than 7 days are deleted at daemon start and hourly.
-- Sending files back to Telegram is not implemented.
+
+#### Sending files back
+
+`telegram-bots --instance <i> send-file --chat-id <chat> [--caption <text>] [--document] <abs path>`
+uploads a file (prints the message id). The Orca bot runs it as a reply, like `notify`; there is no
+separate attachment field on Orca replies, so this CLI is the hook.
+
+- Same chat as the request: pass the header's `chat=<id>` (group ids are negative; `--chat-id -100…` works). Threads/topics are not supported by the bridge.
+- Safety: the path must be absolute and, after resolving `..` and symlinks, inside `<state dir>/attachments` or a directory in `orca.sendDirs` (settings.json key, array of absolute paths; not yet exposed by the Nix module). Anything else is refused, so a prompt-injected bot cannot exfiltrate other files.
+- `--chat-id` must be a configured `chatIds`/`allowedChatIds` entry or a chat already linked to the Orca bot; others are refused. The file is opened first (no final symlink) and checked on the handle, so swapping the path afterwards cannot change what is sent. At daemon start, a `sendDirs` entry that equals or contains the state dir, token file or settings file (or is relative) aborts startup.
+- Limits: regular, non-empty file, at most 50 MB (Bot API upload limit; clear error otherwise). Caption is cut to 1024 chars.
+- jpeg/png/webp up to 10 MB are sent as photos (by extension); everything else, larger images, or `--document`, as documents.
+- Not available for guest chats (the bot cannot post there; the command fails with the guest hint).
 
 #### Button presses
 

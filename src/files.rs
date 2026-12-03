@@ -17,6 +17,129 @@ pub const MESSAGE_TIME: Duration = Duration::from_secs(120);
 /// How long downloaded files are kept.
 pub const RETENTION: Duration = Duration::from_secs(7 * 24 * 3600);
 
+/// Bot API upload limit for `sendDocument`/`sendPhoto` (decimal, to stay under it).
+pub const MAX_UPLOAD_BYTES: u64 = 50_000_000;
+
+/// Bot API `sendPhoto` size limit; bigger images go as documents.
+pub const MAX_PHOTO_BYTES: u64 = 10_000_000;
+
+/// True when the mime type is one `sendPhoto` accepts.
+pub fn is_photo_mime(path: &Path) -> bool {
+    matches!(mime_for(path), "image/jpeg" | "image/png" | "image/webp")
+}
+
+/// Mime type guessed from the extension; `application/octet-stream` when unknown.
+pub fn mime_for(path: &Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "pdf" => "application/pdf",
+        "txt" | "log" | "md" => "text/plain",
+        "json" => "application/json",
+        "csv" => "text/csv",
+        "zip" => "application/zip",
+        "mp4" => "video/mp4",
+        "mp3" => "audio/mpeg",
+        _ => "application/octet-stream",
+    }
+}
+
+/// A file opened for upload: the handle pins the inode that passed every check.
+pub struct Sendable {
+    pub file: fs::File,
+    /// Canonical path of the opened inode (for its name and mime).
+    pub real: PathBuf,
+    pub size: u64,
+}
+
+/// Open `path` (no final symlink, no blocking on FIFOs), then check on the handle that it
+/// resolves inside one of `roots` and is a regular, non-empty file within the upload limit.
+/// Later swaps of the path cannot change what is sent.
+pub fn open_sendable(path: &str, roots: &[PathBuf]) -> Result<Sendable, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let given = Path::new(path);
+    if !given.is_absolute() {
+        return Err(format!("file path must be absolute: {path}"));
+    }
+    let canonical = fs::canonicalize(given).map_err(|err| format!("cannot read {path}: {err}"))?;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc_flags())
+        .open(&canonical)
+        .map_err(|err| format!("cannot read {path}: {err}"))?;
+    let fd_path = format!(
+        "/proc/self/fd/{}",
+        std::os::unix::io::AsRawFd::as_raw_fd(&file)
+    );
+    let real = fs::read_link(&fd_path).map_err(|err| format!("cannot verify {path}: {err}"))?;
+    let allowed = roots
+        .iter()
+        .filter_map(|r| fs::canonicalize(r).ok())
+        .any(|r| real.starts_with(&r));
+    if !allowed {
+        return Err(format!(
+            "{path} is outside the directories the bot may send from (attachments dir and \
+             orca.sendDirs)"
+        ));
+    }
+    let meta = file
+        .metadata()
+        .map_err(|err| format!("cannot read {path}: {err}"))?;
+    if !meta.is_file() {
+        return Err(format!("{path} is not a regular file"));
+    }
+    if meta.len() == 0 {
+        return Err(format!("{path} is empty; Telegram rejects empty files"));
+    }
+    if meta.len() > MAX_UPLOAD_BYTES {
+        return Err(format!(
+            "{path} is {}, over the {} Bot API upload limit",
+            megabytes(meta.len()),
+            megabytes(MAX_UPLOAD_BYTES)
+        ));
+    }
+    Ok(Sendable {
+        file,
+        real,
+        size: meta.len(),
+    })
+}
+
+/// `O_NOFOLLOW | O_NONBLOCK` (Linux values; the daemon is Linux-only, see `/proc` use).
+fn libc_flags() -> i32 {
+    0o400000 | 0o4000
+}
+
+/// Reject a `sendDirs` entry that is not absolute or overlaps `protected` paths (state dir,
+/// token file, settings file, socket) other than inside the attachments dir.
+pub fn check_send_dir(dir: &str, protected: &[PathBuf], attachments: &Path) -> Result<(), String> {
+    if !Path::new(dir).is_absolute() {
+        return Err(format!("orca.sendDirs entry must be absolute: {dir}"));
+    }
+    let real = fs::canonicalize(dir).map_err(|err| format!("orca.sendDirs entry {dir}: {err}"))?;
+    let att = fs::canonicalize(attachments).unwrap_or_else(|_| attachments.to_path_buf());
+    if real.starts_with(&att) {
+        return Ok(());
+    }
+    for p in protected {
+        let p = fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+        if real.starts_with(&p) || p.starts_with(&real) {
+            return Err(format!(
+                "orca.sendDirs entry {dir} overlaps protected path {}",
+                p.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Longest local filename in bytes (filesystems cap a component at 255).
 const NAME_MAX_BYTES: usize = 200;
 
@@ -267,5 +390,26 @@ mod tests {
             size: 3,
         };
         assert_eq!(describe(&saved).lines().count(), 1);
+    }
+
+    #[test]
+    fn send_dir_may_not_expose_state_or_secrets() {
+        let base = std::env::temp_dir().join(format!("tb-sd-{}", std::process::id()));
+        let state = base.join("state");
+        let att = state.join("attachments");
+        let ok = base.join("out");
+        fs::create_dir_all(&att).unwrap();
+        fs::create_dir_all(&ok).unwrap();
+        let token = base.join("token");
+        fs::write(&token, "t").unwrap();
+        let prot = vec![state.clone(), token.clone()];
+        let s = |p: &Path| p.to_str().unwrap().to_string();
+        assert!(check_send_dir(&s(&ok), &prot, &att).is_ok());
+        assert!(check_send_dir(&s(&att), &prot, &att).is_ok());
+        assert!(check_send_dir(&s(&state), &prot, &att).is_err());
+        assert!(check_send_dir(&s(&base), &prot, &att).is_err());
+        assert!(check_send_dir("/", &prot, &att).is_err());
+        assert!(check_send_dir("rel", &prot, &att).is_err());
+        let _ = fs::remove_dir_all(&base);
     }
 }

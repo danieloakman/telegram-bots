@@ -9,7 +9,7 @@ use frankenstein::inline_mode::{
 };
 use frankenstein::methods::{
     AnswerCallbackQueryParams, AnswerGuestQueryParams, EditMessageTextParams, GetFileParams,
-    GetUpdatesParams, SendChatActionParams, SendMessageParams,
+    GetUpdatesParams, SendChatActionParams, SendDocumentParams, SendMessageParams, SendPhotoParams,
 };
 use frankenstein::types::{
     AllowedUpdate, ChatAction, InlineKeyboardButton, InlineKeyboardMarkup, ReplyMarkup,
@@ -20,6 +20,8 @@ use frankenstein::TelegramApi;
 use crate::ipc::{AskChoice, Button};
 
 const TEXT_LIMIT: usize = 3500;
+/// Telegram caps media captions at 1024 characters.
+const CAPTION_LIMIT: usize = 1024;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(70);
 
 /// Bot API origin. `TELEGRAM_BOTS_API_URL` redirects the daemon to a fake server in tests;
@@ -177,6 +179,34 @@ impl Telegram {
             .send_message(&params)
             .map(|response| response.result.message_id)
             .map_err(|err| err.to_string())
+    }
+
+    /// Upload a local file as a photo or document; returns the message id.
+    pub fn send_file(
+        &self,
+        chat_id: i64,
+        path: &Path,
+        caption: Option<&str>,
+        photo: bool,
+    ) -> Result<i32, String> {
+        let upload = frankenstein::input_file::FileUpload::InputFile(path.to_path_buf().into());
+        let caption = caption.map(|c| clip_chars(c, CAPTION_LIMIT));
+        let result = if photo {
+            let params = SendPhotoParams::builder()
+                .chat_id(chat_id)
+                .photo(upload)
+                .maybe_caption(caption)
+                .build();
+            self.bot.send_photo(&params).map(|r| r.result.message_id)
+        } else {
+            let params = SendDocumentParams::builder()
+                .chat_id(chat_id)
+                .document(upload)
+                .maybe_caption(caption)
+                .build();
+            self.bot.send_document(&params).map(|r| r.result.message_id)
+        };
+        result.map_err(|err| err.to_string())
     }
 
     /// The bot's own id and username (getMe).

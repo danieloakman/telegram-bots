@@ -25,4 +25,6 @@ fn skill_command_prints_the_skill_file() {
     assert!(body.contains("action=button-pressed"));
     assert!(body.contains("guest guest_query_id=<id>"));
     assert!(body.contains("notify --guest-query-id <id>"));
+    assert!(body.contains("## Send a file"));
+    assert!(body.contains("send-file --chat-id <chat_id>"));
 }

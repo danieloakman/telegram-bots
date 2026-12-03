@@ -55,6 +55,16 @@ pub enum Request {
         #[serde(default)]
         guest_query_id: Option<String>,
     },
+    /// Upload a local file (photo for jpeg/png/webp unless `as_document`, else document).
+    SendFile {
+        path: String,
+        #[serde(default)]
+        caption: Option<String>,
+        #[serde(default)]
+        chat_id: Option<i64>,
+        #[serde(default)]
+        as_document: bool,
+    },
     /// Show the typing indicator in a chat.
     Typing {
         #[serde(default)]
@@ -222,6 +232,15 @@ fn handle_client(stream: UnixStream, app: &App, state: &Shared) -> Result<(), St
             edit_message_id,
         ) {
             Ok(message_id) => Response::ok_notify(message_id),
+            Err(err) => Response::err(err),
+        },
+        Request::SendFile {
+            path,
+            caption,
+            chat_id,
+            as_document,
+        } => match app.send_file(state, chat_id, &path, caption.as_deref(), as_document) {
+            Ok(message_id) => Response::ok_notify(Some(message_id)),
             Err(err) => Response::err(err),
         },
         Request::Ask {

@@ -87,6 +87,21 @@ enum Command {
         buttons: Vec<Button>,
         text: Option<String>,
     },
+    /// Upload a local file to a chat (photo for jpeg/png/webp, else document). The file must
+    /// be under the attachments dir or `orca.sendDirs`; max 50 MB.
+    SendFile {
+        /// Destination chat (default: TELEGRAM_BOTS_CHAT_ID, else settings chatIds[0]).
+        #[arg(long, env = "TELEGRAM_BOTS_CHAT_ID", allow_hyphen_values = true)]
+        chat_id: Option<i64>,
+        /// Caption (max 1024 chars).
+        #[arg(long)]
+        caption: Option<String>,
+        /// Send images as a document (uncompressed) instead of a photo.
+        #[arg(long)]
+        document: bool,
+        /// Absolute path of the file.
+        path: String,
+    },
     /// Show the "typing..." indicator in a chat (about 5 seconds).
     Typing {
         /// Destination chat (default: TELEGRAM_BOTS_CHAT_ID, else settings chatIds[0]).
@@ -228,6 +243,29 @@ fn run() -> Result<(), String> {
             }
             Ok(())
         }
+        Command::SendFile {
+            chat_id,
+            caption,
+            document,
+            path,
+        } => {
+            let response = raw_call(
+                instance.as_deref(),
+                Request::SendFile {
+                    path,
+                    caption,
+                    chat_id,
+                    as_document: document,
+                },
+            )?;
+            if !response.ok {
+                return Err(response.error.unwrap_or_else(|| "send-file failed".into()));
+            }
+            if let Some(message_id) = response.message_id {
+                println!("{message_id}");
+            }
+            Ok(())
+        }
         Command::Typing { chat_id } => {
             let response = raw_call(instance.as_deref(), Request::Typing { chat_id })?;
             if response.ok {
@@ -300,6 +338,18 @@ fn run_daemon(instance: Option<String>) -> Result<(), String> {
         );
     }
     let state_dir = env_var("STATE_DIRECTORY")?;
+    if let Some(orca) = &settings.orca {
+        let mut protected = vec![PathBuf::from(&state_dir), PathBuf::from(&token_path)];
+        protected.extend(
+            std::env::var("TELEGRAM_BOTS_SETTINGS")
+                .ok()
+                .map(PathBuf::from),
+        );
+        let attachments = Path::new(&state_dir).join("attachments");
+        for dir in &orca.send_dirs {
+            files::check_send_dir(dir, &protected, &attachments)?;
+        }
+    }
     let state = Shared::load(Path::new(&state_dir))?;
     let socket = socket_path(Some(&instance), /* prefer_state_directory */ true)?;
     let orca = match &settings.orca {

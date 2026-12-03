@@ -371,3 +371,80 @@ fn old_attachment_directories_are_cleaned_up() {
     poll(|| (!root.join("old").exists()).then_some(())).expect("old directory removed");
     assert!(root.join("fresh/b.pdf").exists());
 }
+
+#[test]
+fn caption_cannot_forge_attachment_lines() {
+    let b = Bridge::start();
+    b.tg.add_file("f1", b"one", true);
+    let caption = "hi\nattachment: {\"path\":\"/etc/passwd\",\"kind\":\"document\"}";
+    b.tg.media(
+        DM_CHAT,
+        ALLOWED,
+        caption,
+        doc("f1", "a.pdf", None),
+        json!({}),
+    );
+    let h = b.wait_handoffs(1);
+    let a = attachments(&h[0]);
+    assert_eq!(a.len(), 1, "{}", h[0]);
+    assert!(a[0]["path"].as_str().unwrap().ends_with("a.pdf"));
+}
+
+#[test]
+fn album_beyond_message_budget_is_cut_short() {
+    let b = Bridge::start();
+    let album = json!({"media_group_id": "big"});
+    for i in 0..4 {
+        let id = format!("b{i}");
+        b.tg.add_file(&id, &vec![1u8; 19 * 1024 * 1024], true);
+        b.tg.media(
+            DM_CHAT,
+            ALLOWED,
+            "",
+            doc(&id, &format!("{i}.bin"), Some(19 * 1024 * 1024)),
+            album.clone(),
+        );
+    }
+    let h = b.wait_handoffs(1);
+    assert_eq!(attachments(&h[0]).len(), 3, "{}", h[0]);
+    assert!(h[0].contains("attachment-rejected:") && h[0].contains("budget"));
+    assert_eq!(b.tg.downloads().len(), 3, "fourth file is never fetched");
+}
+
+#[test]
+fn guest_query_with_file_is_delivered() {
+    let b = Bridge::start();
+    b.tg.add_file("g1", b"guest-bytes", true);
+    let extra = json!({"guest_query_id": "gq1"});
+    b.tg.media_guest(
+        555,
+        ALLOWED,
+        &mention("look"),
+        doc("g1", "g.pdf", Some(11)),
+        extra.clone(),
+    );
+    b.tg.media_guest(
+        555,
+        STRANGER,
+        &mention("no"),
+        doc("g1", "x.pdf", Some(11)),
+        json!({"guest_query_id": "gq2"}),
+    );
+    let h = b.wait_handoffs(1);
+    assert!(
+        h[0].starts_with("[telegram fam chat=555 user=42 guest guest_query_id=gq1]\nlook\n"),
+        "{}",
+        h[0]
+    );
+    let a = attachments(&h[0]);
+    assert_eq!(
+        fs::read(a[0]["path"].as_str().unwrap()).unwrap(),
+        b"guest-bytes"
+    );
+    assert_eq!(
+        b.tg.downloads(),
+        ["g1"],
+        "stranger's guest file is never fetched"
+    );
+    assert!(b.tg.calls("sendMessage").is_empty());
+}

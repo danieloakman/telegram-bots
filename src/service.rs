@@ -870,8 +870,31 @@ impl App {
         });
         let mut lines = Vec::new();
         let mut delivered = 0;
+        let started = Instant::now();
+        let mut budget = files::MESSAGE_BYTES;
         for file in &job.files {
-            match self.save_file(file, &chat_dir) {
+            // One chat's queue must not stall behind a huge album or a slow download.
+            let over = started.elapsed() > files::MESSAGE_TIME || file.size.unwrap_or(0) > budget;
+            let result = if over {
+                Err((
+                    "skipped: per-message download budget used up".to_string(),
+                    format!(
+                        "❌ Skipped {}: too much data in one message (limit {} or {}s).",
+                        files::sanitize_name(&file.name, file.kind),
+                        files::megabytes(files::MESSAGE_BYTES),
+                        files::MESSAGE_TIME.as_secs()
+                    ),
+                ))
+            } else {
+                self.save_file(file, &chat_dir)
+            };
+            if let Ok(saved) = &result {
+                budget = budget.saturating_sub(saved.size);
+            } else if file.size.is_none() {
+                // Unknown size: assume the worst so it cannot be repeated for free.
+                budget = budget.saturating_sub(files::MAX_BYTES);
+            }
+            match result {
                 Ok(saved) => {
                     delivered += 1;
                     lines.push(files::describe(&saved));
@@ -895,7 +918,7 @@ impl App {
         Some(if job.text.is_empty() {
             block
         } else {
-            format!("{}\n\n{block}", job.text)
+            format!("{}\n\n{block}", files::neutralize_caption(&job.text))
         })
     }
 

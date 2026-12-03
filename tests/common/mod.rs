@@ -270,6 +270,17 @@ impl FakeTelegram {
         self.push(json!({"message": m}));
     }
 
+    /// Like `media`, but delivered as a guest-mode query.
+    pub fn media_guest(&self, chat_id: i64, from: i64, caption: &str, fields: Value, extra: Value) {
+        let mut m = self.message(chat_id, from, "", extra);
+        m.as_object_mut().unwrap().remove("text");
+        m["caption"] = json!(caption);
+        for (k, v) in fields.as_object().into_iter().flatten() {
+            m[k] = v.clone();
+        }
+        self.push(json!({"guest_message": m}));
+    }
+
     /// Message from the bot, as Telegram would embed it in a reply.
     pub fn bot_message_for_reply(&self, chat_id: i64, message_id: i64) -> Value {
         self.bot_message(chat_id, message_id)

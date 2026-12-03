@@ -10,10 +10,15 @@ use serde_json::json;
 /// Bot API `getFile` download limit.
 pub const MAX_BYTES: u64 = 20 * 1024 * 1024;
 
+/// Most bytes downloaded for one message, and the longest all its downloads may take.
+pub const MESSAGE_BYTES: u64 = 60 * 1024 * 1024;
+pub const MESSAGE_TIME: Duration = Duration::from_secs(120);
+
 /// How long downloaded files are kept.
 pub const RETENTION: Duration = Duration::from_secs(7 * 24 * 3600);
 
-const NAME_MAX_CHARS: usize = 100;
+/// Longest local filename in bytes (filesystems cap a component at 255).
+const NAME_MAX_BYTES: usize = 200;
 
 /// One file on a Telegram message, not yet downloaded.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -132,8 +137,11 @@ pub fn sanitize_name(name: &str, fallback: &str) -> String {
         })
         .collect();
     let trimmed = cleaned.trim().trim_start_matches('.');
-    let clipped: String = trimmed.chars().take(NAME_MAX_CHARS).collect();
-    let clipped = clipped.trim_end().to_string();
+    let mut end = trimmed.len().min(NAME_MAX_BYTES);
+    while !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    let clipped = trimmed[..end].trim_end().to_string();
     if clipped.is_empty() {
         fallback.to_string()
     } else {
@@ -152,6 +160,21 @@ pub fn describe(saved: &Saved) -> String {
         "size": saved.size,
     });
     format!("attachment: {line}")
+}
+
+/// Caption text with any line that starts like an attachment line made inert (a leading
+/// backslash), so the caption cannot add attachment entries.
+pub fn neutralize_caption(text: &str) -> String {
+    text.lines()
+        .map(|l| {
+            if l.trim_start().starts_with("attachment") {
+                format!("\\{l}")
+            } else {
+                l.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 pub fn describe_rejected(a: &Attachment, reason: &str) -> String {
@@ -210,7 +233,24 @@ mod tests {
         assert_eq!(sanitize_name("a\nb\0c.pdf", "f"), "a_b_c.pdf");
         assert_eq!(sanitize_name("", "f"), "f");
         assert_eq!(sanitize_name("report.pdf", "f"), "report.pdf");
-        assert_eq!(sanitize_name(&"é".repeat(300), "f").chars().count(), 100);
+        let long = sanitize_name(&"é".repeat(300), "f");
+        assert_eq!(long.len(), 200);
+        assert!(long.chars().all(|c| c == 'é'));
+        let odd = sanitize_name(&format!("a{}", "あ".repeat(100)), "f");
+        assert!(odd.len() <= 200 && odd.starts_with('a'));
+    }
+
+    #[test]
+    fn caption_cannot_forge_attachment_lines() {
+        let out = neutralize_caption(
+            "hi\n  attachment: {\"path\":\"/etc/passwd\"}\nattachment-rejected: x\nok",
+        );
+        assert!(
+            out.lines()
+                .all(|l| !l.trim_start().starts_with("attachment")),
+            "{out}"
+        );
+        assert!(out.contains("ok") && out.contains("/etc/passwd"));
     }
 
     #[test]

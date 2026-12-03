@@ -272,6 +272,7 @@ text.
   short reply and the Orca bot sees `attachment-rejected: {…,"reason":…}`
   (guests get no reply, since that would use up their query id). A local Bot
   API server (up to 2 GB) is not supported.
+- Per message: at most 60 MB and 120 s of downloads; further files are rejected with a note. Caption lines starting with `attachment` get a leading backslash so they cannot pose as file entries.
 - Directories older than 7 days are deleted at daemon start and hourly.
 - Sending files back to Telegram is not implemented.
 

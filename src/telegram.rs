@@ -1,3 +1,6 @@
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
 use std::time::Duration;
 
 use frankenstein::client_ureq::Bot;
@@ -5,8 +8,8 @@ use frankenstein::inline_mode::{
     InlineQueryResult, InlineQueryResultArticle, InputTextMessageContent,
 };
 use frankenstein::methods::{
-    AnswerCallbackQueryParams, AnswerGuestQueryParams, EditMessageTextParams, GetUpdatesParams,
-    SendChatActionParams, SendMessageParams,
+    AnswerCallbackQueryParams, AnswerGuestQueryParams, EditMessageTextParams, GetFileParams,
+    GetUpdatesParams, SendChatActionParams, SendMessageParams,
 };
 use frankenstein::types::{
     AllowedUpdate, ChatAction, InlineKeyboardButton, InlineKeyboardMarkup, ReplyMarkup,
@@ -51,6 +54,15 @@ fn is_loopback_origin(url: &str) -> bool {
 
 pub struct Telegram {
     bot: Bot,
+    agent: ureq::Agent,
+    token: String,
+}
+
+/// Why a file could not be fetched.
+#[derive(Debug, PartialEq, Eq)]
+pub enum FetchError {
+    TooLarge,
+    Failed(String),
 }
 
 /// Where an ask message lives (private chat or guest/inline).
@@ -71,9 +83,67 @@ impl Telegram {
         Self {
             bot: Bot::builder()
                 .api_url(format!("{}/bot{token}", api_base()))
-                .request_agent(agent)
+                .request_agent(agent.clone())
                 .build(),
+            agent,
+            token: token.to_string(),
         }
+    }
+
+    /// Download a file (getFile, then the file endpoint) into `dest`, at most `max` bytes.
+    /// Returns the byte count. `dest` is removed on failure.
+    pub fn fetch_file(&self, file_id: &str, dest: &Path, max: u64) -> Result<u64, FetchError> {
+        let params = GetFileParams::builder().file_id(file_id).build();
+        let file = self.bot.get_file(&params).map_err(|err| {
+            let err = err.to_string();
+            if err.contains("too big") {
+                FetchError::TooLarge
+            } else {
+                FetchError::Failed(format!("getFile: {err}"))
+            }
+        })?;
+        let file = file.result;
+        if file.file_size.is_some_and(|size| size > max) {
+            return Err(FetchError::TooLarge);
+        }
+        let path = file
+            .file_path
+            .ok_or_else(|| FetchError::Failed("getFile returned no file_path".into()))?;
+        let url = format!("{}/file/bot{}/{path}", api_base(), self.token);
+        let result = self.download(&url, dest, max);
+        if result.is_err() {
+            let _ = std::fs::remove_file(dest);
+        }
+        result
+    }
+
+    fn download(&self, url: &str, dest: &Path, max: u64) -> Result<u64, FetchError> {
+        // Errors are described without the URL, which carries the bot token.
+        let failed = |what: &str| FetchError::Failed(what.to_string());
+        let mut response = self
+            .agent
+            .get(url)
+            .call()
+            .map_err(|_| failed("file download request failed"))?;
+        if !response.status().is_success() {
+            return Err(FetchError::Failed(format!(
+                "file download returned HTTP {}",
+                response.status().as_u16()
+            )));
+        }
+        let mut out = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(dest)
+            .map_err(|err| FetchError::Failed(format!("creating file: {err}")))?;
+        let mut reader = response.body_mut().as_reader().take(max + 1);
+        let written = std::io::copy(&mut reader, &mut out)
+            .map_err(|err| FetchError::Failed(format!("writing file: {err}")))?;
+        if written > max {
+            return Err(FetchError::TooLarge);
+        }
+        Ok(written)
     }
 
     pub fn updates(&self, offset: Option<i64>, guest_mode: bool) -> Result<Vec<Update>, String> {

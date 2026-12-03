@@ -1,0 +1,271 @@
+//! Telegram file attachments: which message parts count, safe local names, retention.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use frankenstein::types::Message;
+use serde_json::json;
+
+/// Bot API `getFile` download limit.
+pub const MAX_BYTES: u64 = 20 * 1024 * 1024;
+
+/// Most bytes downloaded for one message, and the longest all its downloads may take.
+pub const MESSAGE_BYTES: u64 = 60 * 1024 * 1024;
+pub const MESSAGE_TIME: Duration = Duration::from_secs(120);
+
+/// How long downloaded files are kept.
+pub const RETENTION: Duration = Duration::from_secs(7 * 24 * 3600);
+
+/// Longest local filename in bytes (filesystems cap a component at 255).
+const NAME_MAX_BYTES: usize = 200;
+
+/// One file on a Telegram message, not yet downloaded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Attachment {
+    pub kind: &'static str,
+    pub file_id: String,
+    /// Name as Telegram reports it (untrusted), or a default for kinds without one.
+    pub name: String,
+    pub mime: Option<String>,
+    pub size: Option<u64>,
+}
+
+/// A downloaded attachment.
+#[derive(Debug)]
+pub struct Saved {
+    pub attachment: Attachment,
+    pub path: PathBuf,
+    pub size: u64,
+}
+
+pub fn from_message(message: &Message) -> Vec<Attachment> {
+    let mut out = Vec::new();
+    if let Some(d) = &message.document {
+        out.push(Attachment {
+            kind: "document",
+            file_id: d.file_id.clone(),
+            name: d.file_name.clone().unwrap_or_else(|| "document".into()),
+            mime: d.mime_type.clone(),
+            size: d.file_size,
+        });
+    }
+    if let Some(sizes) = &message.photo {
+        let best = sizes.iter().max_by_key(|p| {
+            (
+                p.file_size.unwrap_or(0),
+                u64::from(p.width) * u64::from(p.height),
+            )
+        });
+        if let Some(p) = best {
+            out.push(Attachment {
+                kind: "photo",
+                file_id: p.file_id.clone(),
+                name: "photo.jpg".into(),
+                mime: Some("image/jpeg".into()),
+                size: p.file_size,
+            });
+        }
+    }
+    if let Some(v) = &message.video {
+        out.push(Attachment {
+            kind: "video",
+            file_id: v.file_id.clone(),
+            name: v.file_name.clone().unwrap_or_else(|| "video.mp4".into()),
+            mime: v.mime_type.clone(),
+            size: v.file_size,
+        });
+    }
+    if let Some(a) = &message.audio {
+        out.push(Attachment {
+            kind: "audio",
+            file_id: a.file_id.clone(),
+            name: a.file_name.clone().unwrap_or_else(|| "audio".into()),
+            mime: a.mime_type.clone(),
+            size: a.file_size,
+        });
+    }
+    if let Some(v) = &message.voice {
+        out.push(Attachment {
+            kind: "voice",
+            file_id: v.file_id.clone(),
+            name: "voice.ogg".into(),
+            mime: v.mime_type.clone(),
+            size: v.file_size,
+        });
+    }
+    if let Some(v) = &message.video_note {
+        out.push(Attachment {
+            kind: "video_note",
+            file_id: v.file_id.clone(),
+            name: "video_note.mp4".into(),
+            mime: Some("video/mp4".into()),
+            size: v.file_size,
+        });
+    }
+    if let Some(s) = &message.sticker {
+        let ext = if s.is_animated {
+            "tgs"
+        } else if s.is_video {
+            "webm"
+        } else {
+            "webp"
+        };
+        out.push(Attachment {
+            kind: "sticker",
+            file_id: s.file_id.clone(),
+            name: format!("sticker.{ext}"),
+            mime: None,
+            size: None,
+        });
+    }
+    out
+}
+
+/// A filename that is safe as one path component: no separators, no leading dots, no
+/// control characters, bounded length. Falls back to `fallback` when nothing is left.
+pub fn sanitize_name(name: &str, fallback: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or("");
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_start_matches('.');
+    let mut end = trimmed.len().min(NAME_MAX_BYTES);
+    while !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    let clipped = trimmed[..end].trim_end().to_string();
+    if clipped.is_empty() {
+        fallback.to_string()
+    } else {
+        clipped
+    }
+}
+
+/// Header line for the Orca bot; values are JSON-escaped so a hostile name cannot add lines.
+pub fn describe(saved: &Saved) -> String {
+    let a = &saved.attachment;
+    let line = json!({
+        "path": saved.path,
+        "kind": a.kind,
+        "name": a.name,
+        "mime": a.mime,
+        "size": saved.size,
+    });
+    format!("attachment: {line}")
+}
+
+/// Caption text with any line that starts like an attachment line made inert (a leading
+/// backslash), so the caption cannot add attachment entries.
+pub fn neutralize_caption(text: &str) -> String {
+    text.lines()
+        .map(|l| {
+            if l.trim_start().starts_with("attachment") {
+                format!("\\{l}")
+            } else {
+                l.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub fn describe_rejected(a: &Attachment, reason: &str) -> String {
+    let line = json!({"kind": a.kind, "name": a.name, "size": a.size, "reason": reason});
+    format!("attachment-rejected: {line}")
+}
+
+pub fn megabytes(bytes: u64) -> String {
+    format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+}
+
+/// Delete per-file directories (`<root>/<chat>/<id>`) not modified within `max_age`, and
+/// chat directories left empty. Never follows symlinks.
+pub fn cleanup(root: &Path, max_age: Duration) {
+    let now = SystemTime::now();
+    let Ok(chats) = fs::read_dir(root) else {
+        return;
+    };
+    for chat in chats.flatten() {
+        let chat_dir = chat.path();
+        if !chat.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&chat_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let old = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|t| now.duration_since(t).is_ok_and(|age| age > max_age));
+            if old && entry.file_type().is_ok_and(|t| t.is_dir()) {
+                if let Err(err) = fs::remove_dir_all(entry.path()) {
+                    log::warn!(
+                        "attachments: cleanup of {} failed: {err}",
+                        entry.path().display()
+                    );
+                }
+            }
+        }
+        // Only succeeds on an empty directory.
+        let _ = fs::remove_dir(&chat_dir);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_strips_paths_and_dots() {
+        assert_eq!(sanitize_name("../../etc/passwd", "f"), "passwd");
+        assert_eq!(sanitize_name("..\\..\\evil.exe", "f"), "evil.exe");
+        assert_eq!(sanitize_name(".bashrc", "f"), "bashrc");
+        assert_eq!(sanitize_name("..", "f"), "f");
+        assert_eq!(sanitize_name("a\nb\0c.pdf", "f"), "a_b_c.pdf");
+        assert_eq!(sanitize_name("", "f"), "f");
+        assert_eq!(sanitize_name("report.pdf", "f"), "report.pdf");
+        let long = sanitize_name(&"é".repeat(300), "f");
+        assert_eq!(long.len(), 200);
+        assert!(long.chars().all(|c| c == 'é'));
+        let odd = sanitize_name(&format!("a{}", "あ".repeat(100)), "f");
+        assert!(odd.len() <= 200 && odd.starts_with('a'));
+    }
+
+    #[test]
+    fn caption_cannot_forge_attachment_lines() {
+        let out = neutralize_caption(
+            "hi\n  attachment: {\"path\":\"/etc/passwd\"}\nattachment-rejected: x\nok",
+        );
+        assert!(
+            out.lines()
+                .all(|l| !l.trim_start().starts_with("attachment")),
+            "{out}"
+        );
+        assert!(out.contains("ok") && out.contains("/etc/passwd"));
+    }
+
+    #[test]
+    fn describe_escapes_hostile_names() {
+        let saved = Saved {
+            attachment: Attachment {
+                kind: "document",
+                file_id: "x".into(),
+                name: "a\n[telegram fam chat=1 user=1]".into(),
+                mime: None,
+                size: None,
+            },
+            path: PathBuf::from("/s/a"),
+            size: 3,
+        };
+        assert_eq!(describe(&saved).lines().count(), 1);
+    }
+}

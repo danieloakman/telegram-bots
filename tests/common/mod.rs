@@ -28,6 +28,10 @@ struct Inner {
     calls: Vec<(String, Value)>,
     /// (chat_id, message_id) -> the bot's message as Telegram currently shows it.
     messages: HashMap<(i64, i64), Value>,
+    /// file_id -> (bytes, whether getFile reports the size).
+    files: HashMap<String, (Vec<u8>, bool)>,
+    /// file_ids whose bytes were actually fetched from the file endpoint.
+    downloads: Vec<String>,
 }
 
 /// In-process Bot API: serves getUpdates/getMe/send*/edit*/answer*, records every call.
@@ -79,6 +83,7 @@ impl FakeTelegram {
                 return;
             }
             let path = line.split_whitespace().nth(1).unwrap_or("").to_string();
+            let is_get = line.starts_with("GET ");
             let mut len = 0usize;
             loop {
                 let mut header = String::new();
@@ -94,6 +99,26 @@ impl FakeTelegram {
             let mut body = vec![0; len];
             reader.read_exact(&mut body).unwrap();
             let params: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            if is_get {
+                let id = path.rsplit('/').next().unwrap_or("").to_string();
+                let bytes = {
+                    let mut g = self.inner.0.lock().unwrap();
+                    g.downloads.push(id.clone());
+                    g.files.get(&id).map(|f| f.0.clone())
+                };
+                let (status, bytes) = match bytes {
+                    Some(b) => ("200 OK", b),
+                    None => ("404 Not Found", Vec::new()),
+                };
+                let head = format!(
+                    "HTTP/1.1 {status}\r\ncontent-length: {}\r\n\r\n",
+                    bytes.len()
+                );
+                if stream.write_all(head.as_bytes()).is_err() || stream.write_all(&bytes).is_err() {
+                    return;
+                }
+                continue;
+            }
             let method = path.rsplit('/').next().unwrap_or("").to_string();
             let reply = self.handle(&method, params);
             let out = json!({"ok": true, "result": reply}).to_string();
@@ -151,6 +176,21 @@ impl FakeTelegram {
                 }
                 json!(true)
             }
+            "getFile" => {
+                let id = params["file_id"].as_str().unwrap_or("").to_string();
+                match g.files.get(&id) {
+                    Some((bytes, report_size)) => {
+                        let mut f = json!({
+                            "file_id": id, "file_unique_id": id, "file_path": format!("files/{id}"),
+                        });
+                        if *report_size {
+                            f["file_size"] = json!(bytes.len());
+                        }
+                        f
+                    }
+                    None => Value::Null,
+                }
+            }
             "answerGuestQuery" => json!({"inline_message_id": "inl1"}),
             _ => json!(true),
         }
@@ -199,6 +239,51 @@ impl FakeTelegram {
             .expect("known bot message");
         let m = self.message(chat_id, from, text, json!({"reply_to_message": reply}));
         self.push(json!({"message": m}));
+    }
+
+    /// Make `bytes` downloadable as `file_id`. `report_size` false hides the size from getFile.
+    pub fn add_file(&self, file_id: &str, bytes: &[u8], report_size: bool) {
+        self.inner
+            .0
+            .lock()
+            .unwrap()
+            .files
+            .insert(file_id.into(), (bytes.to_vec(), report_size));
+    }
+
+    /// File ids fetched from the file endpoint so far.
+    pub fn downloads(&self) -> Vec<String> {
+        self.inner.0.lock().unwrap().downloads.clone()
+    }
+
+    /// A message carrying files (`fields` like `{"document": {...}}`) plus extra message keys
+    /// such as `media_group_id` or `reply_to_message`.
+    pub fn media(&self, chat_id: i64, from: i64, caption: &str, fields: Value, extra: Value) {
+        let mut m = self.message(chat_id, from, "", extra);
+        m.as_object_mut().unwrap().remove("text");
+        if !caption.is_empty() {
+            m["caption"] = json!(caption);
+        }
+        for (k, v) in fields.as_object().into_iter().flatten() {
+            m[k] = v.clone();
+        }
+        self.push(json!({"message": m}));
+    }
+
+    /// Like `media`, but delivered as a guest-mode query.
+    pub fn media_guest(&self, chat_id: i64, from: i64, caption: &str, fields: Value, extra: Value) {
+        let mut m = self.message(chat_id, from, "", extra);
+        m.as_object_mut().unwrap().remove("text");
+        m["caption"] = json!(caption);
+        for (k, v) in fields.as_object().into_iter().flatten() {
+            m[k] = v.clone();
+        }
+        self.push(json!({"guest_message": m}));
+    }
+
+    /// Message from the bot, as Telegram would embed it in a reply.
+    pub fn bot_message_for_reply(&self, chat_id: i64, message_id: i64) -> Value {
+        self.bot_message(chat_id, message_id)
     }
 
     /// Guest-mode query: the user @mentions the bot in a chat it is not in.
@@ -307,6 +392,11 @@ impl Bridge {
     }
 
     pub fn start_with(guest_mode: bool) -> Self {
+        Self::start_seeded(guest_mode, |_| {})
+    }
+
+    /// Like `start_with`, but `seed` can prepare the state dir before the daemon starts.
+    pub fn start_seeded(guest_mode: bool, seed: impl FnOnce(&Path)) -> Self {
         let tg = FakeTelegram::start();
         let dir = std::env::temp_dir().join(format!(
             "tb-bridge-{}-{}",
@@ -314,6 +404,7 @@ impl Bridge {
             rand_bump() + now() as i64
         ));
         fs::create_dir_all(dir.join("state")).unwrap();
+        seed(&dir.join("state"));
         fs::write(dir.join("token"), "TESTTOKEN").unwrap();
         let settings = json!({
             "instance": "fam", "chatIds": [DM_CHAT], "allowedUserIds": [ALLOWED],
@@ -337,6 +428,10 @@ impl Bridge {
         poll(|| bridge.dir.join("sock").exists().then_some(())).expect("daemon control socket");
         bridge.tg.wait_calls("getMe", 1);
         bridge
+    }
+
+    pub fn state_dir(&self) -> PathBuf {
+        self.dir.join("state")
     }
 
     pub fn socket(&self) -> PathBuf {

@@ -1,4 +1,7 @@
 use std::collections::HashMap;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::process::Command;
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
@@ -10,12 +13,13 @@ use frankenstein::updates::{Update, UpdateContent};
 use uuid::Uuid;
 
 use crate::commands;
+use crate::files::{self, Attachment};
 use crate::ipc::{AskChoice, Button};
 use crate::orca::{Notice, Orca};
 use crate::proc::{self, ProcOutput};
 use crate::settings::{OrcaAck, RunnableCommand, Settings};
 use crate::state::{PendingAsk, Shared};
-use crate::telegram::{self, EditTarget, Telegram};
+use crate::telegram::{self, EditTarget, FetchError, Telegram};
 
 pub struct App {
     settings: Settings,
@@ -25,6 +29,27 @@ pub struct App {
     orca_queues: Mutex<HashMap<i64, Sender<OrcaJob>>>,
     /// The bot's own (id, username) from getMe, cached after the first success.
     bot_identity: Mutex<IdentityCache>,
+    /// Media-group items waiting for the rest of their album, keyed (chat, media_group_id).
+    albums: Mutex<HashMap<(i64, String), Album>>,
+}
+
+/// Quiet time after the last item before an album is delivered.
+const ALBUM_QUIET: Duration = Duration::from_millis(1200);
+
+/// Items of one media group collected so far.
+struct Album {
+    chat_id: i64,
+    user_id: i64,
+    group: bool,
+    guest: Option<String>,
+    files: Vec<Attachment>,
+    /// Caption (mention stripped) of the first item that has one.
+    text: String,
+    /// Some item addressed the bot (always true outside groups).
+    addressed: bool,
+    update_id: i64,
+    date: u64,
+    last_item: Instant,
 }
 
 #[derive(Default)]
@@ -32,6 +57,9 @@ struct IdentityCache {
     me: Option<(u64, String)>,
     last_failure: Option<Instant>,
 }
+
+/// Subdirectory of the state dir that holds downloaded attachments.
+const ATTACHMENTS_DIR: &str = "attachments";
 
 /// Minimum gap between getMe retries after a failure.
 const GETME_RETRY: Duration = Duration::from_secs(30);
@@ -45,6 +73,7 @@ struct OrcaJob {
     /// Header `action=` value (`None` for plain messages).
     action: Option<&'static str>,
     text: String,
+    files: Vec<Attachment>,
 }
 
 /// Refuse a normal send to a chat that last spoke as a guest chat: Telegram would answer
@@ -91,6 +120,7 @@ impl App {
             orca,
             orca_queues: Mutex::new(HashMap::new()),
             bot_identity: Mutex::new(IdentityCache::default()),
+            albums: Mutex::new(HashMap::new()),
         }
     }
 
@@ -104,6 +134,11 @@ impl App {
         );
         if self.orca.is_some() {
             let _ = self.bot_identity();
+            let root = state.dir().join(ATTACHMENTS_DIR);
+            thread::spawn(move || loop {
+                files::cleanup(&root, files::RETENTION);
+                thread::sleep(Duration::from_secs(3600));
+            });
         }
         loop {
             if let Err(err) = self.poll_once(&state) {
@@ -210,10 +245,33 @@ impl App {
         if self.orca.is_some() && !orca_guest && !self.group_message_permitted(&message, user_id) {
             return Ok(());
         }
-        let Some(text) = message.text.as_deref().map(str::trim) else {
-            log::info!("ignored non-text message chat_id={chat_id}");
-            return Ok(());
+        let attachments = if self.orca.is_some() {
+            files::from_message(&message)
+        } else {
+            Vec::new()
         };
+        let text = if attachments.is_empty() {
+            message.text.as_deref()
+        } else {
+            message.caption.as_deref()
+        };
+        let Some(text) = text.map(str::trim) else {
+            if attachments.is_empty() {
+                log::info!("ignored non-text message chat_id={chat_id}");
+                return Ok(());
+            }
+            return self.route_media(&message, "", guest_query_id, update_id, attachments, state);
+        };
+        if !attachments.is_empty() {
+            return self.route_media(
+                &message,
+                text,
+                guest_query_id,
+                update_id,
+                attachments,
+                state,
+            );
+        }
         if text.is_empty() {
             return Ok(());
         }
@@ -422,20 +480,11 @@ impl App {
         // In groups only answer when addressed: @mention or a reply to one of the bot's messages.
         let stripped;
         let text = if group {
-            let Some((bot_id, username)) = self.bot_identity() else {
-                return;
-            };
-            let replies_to_bot = message
-                .reply_to_message
-                .as_ref()
-                .and_then(|m| m.from.as_ref())
-                .is_some_and(|u| u.id == bot_id);
-            let mentioned = strip_mention(text, &username);
-            if mentioned.is_none() && !replies_to_bot {
+            let Some(addressed) = self.addressed_text(message, text) else {
                 log::debug!("orca: ignored unaddressed group message");
                 return;
-            }
-            stripped = mentioned.unwrap_or_else(|| text.to_string());
+            };
+            stripped = addressed;
             if stripped.is_empty() {
                 return;
             }
@@ -451,7 +500,181 @@ impl App {
             return;
         }
         if self.claim_orca(chat_id, update_id, state) {
-            self.queue_orca(chat_id, user_id, group, None, None, text, state);
+            self.queue_orca(chat_id, user_id, group, None, None, text, Vec::new(), state);
+        }
+    }
+
+    /// Group message text without the bot mention, if the message addresses the bot (an
+    /// @mention or a reply to one of its messages). `None` when unaddressed or getMe failed.
+    fn addressed_text(&self, message: &Message, text: &str) -> Option<String> {
+        let (bot_id, username) = self.bot_identity()?;
+        let replies_to_bot = message
+            .reply_to_message
+            .as_ref()
+            .and_then(|m| m.from.as_ref())
+            .is_some_and(|u| u.id == bot_id);
+        let mentioned = strip_mention(text, &username);
+        if mentioned.is_none() && !replies_to_bot {
+            return None;
+        }
+        Some(mentioned.unwrap_or_else(|| text.to_string()))
+    }
+
+    /// A message with files from an allowed sender: private chats, groups when addressed, and
+    /// guest queries. Nothing is downloaded before these gates pass. Album items are collected
+    /// and delivered as one message.
+    fn route_media(
+        self: &Arc<Self>,
+        message: &Message,
+        caption: &str,
+        guest: Option<String>,
+        update_id: i64,
+        files: Vec<Attachment>,
+        state: &Arc<Shared>,
+    ) -> Result<(), String> {
+        let chat_id = message.chat.id;
+        let Some(user_id) = message.from.as_ref().map(|u| u.id as i64) else {
+            return Ok(());
+        };
+        if !self.settings.allowed_user_ids.contains(&user_id) {
+            log::info!("orca: ignored files from disallowed sender chat_id={chat_id}");
+            return Ok(());
+        }
+        if message.forward_origin.is_some() {
+            log::debug!("orca: ignored forwarded files chat_id={chat_id}");
+            return Ok(());
+        }
+        let group = match message.chat.type_field {
+            ChatType::Private => false,
+            ChatType::Group | ChatType::Supergroup => true,
+            _ if guest.is_some() => false,
+            _ => {
+                log::info!("orca: ignored unsupported chat chat_id={chat_id}");
+                return Ok(());
+            }
+        };
+        if let Some(query_id) = &guest {
+            if query_id.is_empty()
+                || !query_id
+                    .chars()
+                    .all(|c| c.is_ascii_graphic() && !matches!(c, ']' | '"'))
+            {
+                log::info!("orca: dropped guest files with unusable query id chat_id={chat_id}");
+                return Ok(());
+            }
+        }
+        let mention = if guest.is_some() {
+            self.bot_identity()
+                .and_then(|(_, name)| strip_mention(caption, &name))
+        } else {
+            None
+        };
+        let (addressed, text) = if group {
+            match self.addressed_text(message, caption) {
+                Some(text) => (true, text),
+                None => (false, String::new()),
+            }
+        } else {
+            (true, mention.unwrap_or_else(|| caption.to_string()))
+        };
+        let group = group && guest.is_none();
+        let Some(group_id) = message.media_group_id.clone() else {
+            if addressed {
+                self.finish_media(
+                    Album {
+                        chat_id,
+                        user_id,
+                        group,
+                        guest,
+                        files,
+                        text,
+                        addressed,
+                        update_id,
+                        date: message.date,
+                        last_item: Instant::now(),
+                    },
+                    state,
+                );
+            } else {
+                log::debug!("orca: ignored unaddressed group files");
+            }
+            return Ok(());
+        };
+        let mut albums = self.albums.lock().expect("albums lock");
+        let key = (chat_id, group_id);
+        if let Some(album) = albums.get_mut(&key) {
+            album.files.extend(files);
+            album.addressed |= addressed;
+            if album.text.is_empty() {
+                album.text = text;
+            }
+            album.update_id = album.update_id.max(update_id);
+            album.last_item = Instant::now();
+            return Ok(());
+        }
+        albums.insert(
+            key.clone(),
+            Album {
+                chat_id,
+                user_id,
+                group,
+                guest,
+                files,
+                text,
+                addressed,
+                update_id,
+                date: message.date,
+                last_item: Instant::now(),
+            },
+        );
+        drop(albums);
+        let app = Arc::clone(self);
+        let state = Arc::clone(state);
+        thread::spawn(move || loop {
+            thread::sleep(Duration::from_millis(100));
+            let mut albums = app.albums.lock().expect("albums lock");
+            if albums
+                .get(&key)
+                .is_some_and(|a| a.last_item.elapsed() >= ALBUM_QUIET)
+            {
+                let album = albums.remove(&key).expect("album present");
+                drop(albums);
+                if album.addressed {
+                    app.finish_media(album, &state);
+                } else {
+                    log::debug!("orca: ignored unaddressed group album");
+                }
+                return;
+            }
+        });
+        Ok(())
+    }
+
+    /// Dedupe and queue a complete, addressed media message.
+    fn finish_media(self: &Arc<Self>, album: Album, state: &Arc<Shared>) {
+        let chat_id = album.chat_id;
+        if !state.orca_dedupe_known() && state.predates_start(album.date) {
+            log::info!("orca: skipped files older than daemon start chat_id={chat_id}");
+            return;
+        }
+        let claimed = match state.claim_orca_update(album.update_id) {
+            Ok(claimed) => claimed,
+            Err(err) => {
+                log::error!("orca: {err}");
+                return;
+            }
+        };
+        if claimed {
+            self.queue_orca(
+                chat_id,
+                album.user_id,
+                album.group,
+                None,
+                album.guest.as_deref(),
+                &album.text,
+                album.files,
+                state,
+            );
         }
     }
 
@@ -496,7 +719,16 @@ impl App {
             return;
         }
         match state.claim_orca_update(update_id) {
-            Ok(true) => self.queue_orca(chat_id, user_id, false, None, Some(query_id), text, state),
+            Ok(true) => self.queue_orca(
+                chat_id,
+                user_id,
+                false,
+                None,
+                Some(query_id),
+                text,
+                Vec::new(),
+                state,
+            ),
             Ok(false) => {}
             Err(err) => {
                 log::error!("orca: {err}");
@@ -537,6 +769,7 @@ impl App {
         action: Option<&'static str>,
         guest_query_id: Option<&str>,
         text: &str,
+        files: Vec<Attachment>,
         state: &Arc<Shared>,
     ) {
         // Guest chats cannot be typed into and all share one Orca chat (one FIFO).
@@ -563,6 +796,7 @@ impl App {
             group,
             action,
             text: text.to_string(),
+            files,
         };
         let mut queues = self.orca_queues.lock().expect("orca_queues lock");
         let tx = queues.entry(queue_key).or_insert_with(|| {
@@ -583,6 +817,14 @@ impl App {
         let Some(orca) = &self.orca else { return };
         let chat_id = job.chat_id;
         let guest = job.guest_query_id.as_deref();
+        let text = if job.files.is_empty() {
+            job.text.clone()
+        } else {
+            match self.with_attachments(&job, state) {
+                Some(text) => text,
+                None => return,
+            }
+        };
         match orca.deliver(
             state,
             chat_id,
@@ -590,7 +832,7 @@ impl App {
             job.group,
             job.action,
             guest,
-            &job.text,
+            &text,
         ) {
             Ok(Notice::None) => log::info!("orca: handed off chat_id={chat_id}"),
             Ok(notice) => {
@@ -611,6 +853,126 @@ impl App {
                 log::error!("orca: handoff failed chat_id={chat_id}: {err}");
                 let reply = format!("❌ Could not reach Orca: {}", sanitize_command_error(&err));
                 self.deliver_text(chat_id, guest, &reply, state);
+            }
+        }
+    }
+
+    /// Download the job's files and append one `attachment:` line per file to the text.
+    /// Rejected files get a reply to the sender (not for guests, whose query id must stay
+    /// free for the agent) and an `attachment-rejected:` line. `None` means nothing to hand over.
+    fn with_attachments(&self, job: &OrcaJob, state: &Shared) -> Option<String> {
+        let chat_id = job.chat_id;
+        let guest = job.guest_query_id.as_deref();
+        let chat_dir = state.dir().join(ATTACHMENTS_DIR).join(if guest.is_some() {
+            "guest".to_string()
+        } else {
+            chat_id.to_string()
+        });
+        let mut lines = Vec::new();
+        let mut delivered = 0;
+        let started = Instant::now();
+        let mut budget = files::MESSAGE_BYTES;
+        for file in &job.files {
+            // One chat's queue must not stall behind a huge album or a slow download.
+            let over = started.elapsed() > files::MESSAGE_TIME || file.size.unwrap_or(0) > budget;
+            let result = if over {
+                Err((
+                    "skipped: per-message download budget used up".to_string(),
+                    format!(
+                        "❌ Skipped {}: too much data in one message (limit {} or {}s).",
+                        files::sanitize_name(&file.name, file.kind),
+                        files::megabytes(files::MESSAGE_BYTES),
+                        files::MESSAGE_TIME.as_secs()
+                    ),
+                ))
+            } else {
+                self.save_file(file, &chat_dir)
+            };
+            if let Ok(saved) = &result {
+                budget = budget.saturating_sub(saved.size);
+            } else if file.size.is_none() {
+                // Unknown size: assume the worst so it cannot be repeated for free.
+                budget = budget.saturating_sub(files::MAX_BYTES);
+            }
+            match result {
+                Ok(saved) => {
+                    delivered += 1;
+                    lines.push(files::describe(&saved));
+                }
+                Err((reason, reply)) => {
+                    log::warn!(
+                        "orca: file not delivered chat_id={chat_id} kind={}: {reason}",
+                        file.kind
+                    );
+                    lines.push(files::describe_rejected(file, &reason));
+                    if guest.is_none() {
+                        self.deliver_text(chat_id, None, &reply, state);
+                    }
+                }
+            }
+        }
+        if job.text.is_empty() && delivered == 0 && guest.is_none() {
+            return None;
+        }
+        let block = lines.join("\n");
+        Some(if job.text.is_empty() {
+            block
+        } else {
+            format!("{}\n\n{block}", files::neutralize_caption(&job.text))
+        })
+    }
+
+    /// Download one file into its own fresh directory under `chat_dir`.
+    /// `Err((reason for the Orca bot, reply for the sender))`.
+    fn save_file(
+        &self,
+        file: &Attachment,
+        chat_dir: &Path,
+    ) -> Result<files::Saved, (String, String)> {
+        let label = files::sanitize_name(&file.name, file.kind);
+        let too_large = |size: Option<u64>| {
+            let size = size
+                .map(|s| format!(" ({})", files::megabytes(s)))
+                .unwrap_or_default();
+            (
+                format!(
+                    "larger than the {} Telegram bot download limit",
+                    files::megabytes(files::MAX_BYTES)
+                ),
+                format!(
+                    "❌ {label}{size} is too large: bots can download files up to {} only.",
+                    files::megabytes(files::MAX_BYTES)
+                ),
+            )
+        };
+        if file.size.is_some_and(|s| s > files::MAX_BYTES) {
+            return Err(too_large(file.size));
+        }
+        let failed = |why: String| {
+            (
+                format!("download failed: {why}"),
+                format!("❌ Could not download {label}."),
+            )
+        };
+        let dir = chat_dir.join(Uuid::new_v4().simple().to_string());
+        fs::create_dir_all(&dir).map_err(|err| failed(format!("creating directory: {err}")))?;
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        let path = dir.join(&label);
+        match self
+            .telegram
+            .fetch_file(&file.file_id, &path, files::MAX_BYTES)
+        {
+            Ok(size) => Ok(files::Saved {
+                attachment: file.clone(),
+                path,
+                size,
+            }),
+            Err(err) => {
+                let _ = fs::remove_dir_all(&dir);
+                Err(match err {
+                    FetchError::TooLarge => too_large(file.size),
+                    FetchError::Failed(why) => failed(why),
+                })
             }
         }
     }
@@ -788,6 +1150,7 @@ impl App {
             Some("button-pressed"),
             None,
             &text,
+            Vec::new(),
             state,
         );
     }

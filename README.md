@@ -341,7 +341,7 @@ MIT
 `tests/bridge.rs` runs the real daemon against an in-process fake Bot API
 (`tests/common/mod.rs`) and a fake Orca CLI, so button, group and guest
 behaviour is testable without live Telegram. `TELEGRAM_BOTS_API_URL` points the
-daemon at the fake (default `https://api.telegram.org`). The fake simulates DMs,
+daemon at the fake (loopback `http://127.0.0.1`/`localhost` only; anything else is ignored; default `https://api.telegram.org`). The fake simulates DMs,
 group messages, @mentions, replies to the bot, guest queries and
 `callback_query` presses (fresh, stale/double, late), and records
 `sendMessage`, `editMessageText`, `answerCallbackQuery`, `answerGuestQuery`.

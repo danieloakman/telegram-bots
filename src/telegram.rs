@@ -19,13 +19,34 @@ use crate::ipc::{AskChoice, Button};
 const TEXT_LIMIT: usize = 3500;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(70);
 
-/// Bot API origin; `TELEGRAM_BOTS_API_URL` points the daemon at a fake server in tests.
+/// Bot API origin. `TELEGRAM_BOTS_API_URL` redirects the daemon to a fake server in tests;
+/// only loopback origins are accepted so the bot token cannot be sent to another host.
 fn api_base() -> String {
-    std::env::var("TELEGRAM_BOTS_API_URL")
+    const DEFAULT: &str = "https://api.telegram.org";
+    let Some(url) = std::env::var("TELEGRAM_BOTS_API_URL")
         .ok()
-        .map(|url| url.trim_end_matches('/').to_string())
+        .map(|url| url.trim().trim_end_matches('/').to_string())
         .filter(|url| !url.is_empty())
-        .unwrap_or_else(|| "https://api.telegram.org".into())
+    else {
+        return DEFAULT.into();
+    };
+    if is_loopback_origin(&url) {
+        log::warn!("TELEGRAM_BOTS_API_URL active: Bot API calls go to {url}");
+        url
+    } else {
+        log::error!("ignoring TELEGRAM_BOTS_API_URL={url:?}: only http://127.0.0.1 or http://localhost allowed");
+        DEFAULT.into()
+    }
+}
+
+fn is_loopback_origin(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    // Origin only: host[:port], no path, userinfo or query.
+    let (host, port) = rest.split_once(':').unwrap_or((rest, ""));
+    (host == "127.0.0.1" || host == "localhost")
+        && (port.is_empty() || port.bytes().all(|b| b.is_ascii_digit()))
 }
 
 pub struct Telegram {
@@ -276,6 +297,20 @@ fn clip(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn api_override_accepts_only_loopback_origins() {
+        use super::is_loopback_origin as ok;
+        assert!(ok("http://127.0.0.1:8080"));
+        assert!(ok("http://localhost:9"));
+        assert!(ok("http://localhost"));
+        assert!(!ok("https://127.0.0.1:8080"));
+        assert!(!ok("http://evil.example"));
+        assert!(!ok("http://127.0.0.1.evil.example"));
+        assert!(!ok("http://127.0.0.1:80@evil.example"));
+        assert!(!ok("http://localhost:80/x"));
+        assert!(!ok("http://127.0.0.1:80?x=1"));
+    }
+
     use super::*;
 
     #[test]

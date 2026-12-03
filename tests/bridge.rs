@@ -34,7 +34,7 @@ fn stranger_dm_is_ignored() {
     let b = Bridge::start();
     b.tg.dm(STRANGER, "let me in");
     b.tg.dm(ALLOWED, "real");
-    let h = b.settled_handoffs();
+    let h = b.settled_handoffs(Via::Dm);
     assert_eq!(h.len(), 1);
     assert!(h[0].contains("real"));
     assert!(b.tg.calls("sendMessage").is_empty());
@@ -46,7 +46,7 @@ fn group_needs_mention_or_reply() {
     b.tg.say(GROUP_CHAT, ALLOWED, "just chatting");
     b.tg.say(GROUP_CHAT, STRANGER, "@BrownFamBot hi from a stranger");
     b.tg.say(GROUP_CHAT, ALLOWED, "@BrownFamBot what's up");
-    let h = b.settled_handoffs();
+    let h = b.settled_handoffs(Via::Group);
     assert_eq!(h.len(), 1, "{h:?}");
     assert!(h[0].starts_with("[telegram fam chat=-100 user=42 group]"));
     assert!(h[0].contains("what's up") && !h[0].contains("@BrownFamBot"));
@@ -69,7 +69,7 @@ fn guest_query_from_allowed_user_only() {
     let b = Bridge::start();
     b.tg.guest(555, STRANGER, "@BrownFamBot hi", "q-bad");
     b.tg.guest(555, ALLOWED, "@BrownFamBot hi", "q1");
-    let h = b.settled_handoffs();
+    let h = b.settled_handoffs(Via::Guest);
     assert_eq!(h.len(), 1, "{h:?}");
     assert!(h[0].starts_with("[telegram fam chat=555 user=42 guest guest_query_id=q1]"));
 }
@@ -79,29 +79,49 @@ fn guest_reply_is_answered_once_and_buttons_rejected() {
     let b = Bridge::start();
     b.cli(&["notify", "--guest-query-id", "q1", "first"]);
     assert_eq!(b.tg.calls("answerGuestQuery").len(), 1);
-    let again = std::process::Command::new(env!("CARGO_BIN_EXE_telegram-bots"))
-        .args([
-            "--instance",
-            "fam",
-            "notify",
-            "--guest-query-id",
-            "q1",
-            "second",
-        ])
-        .env("TELEGRAM_BOTS_SOCKET", b.socket())
-        .output()
-        .unwrap();
-    assert!(!again.status.success());
+    let err = b.cli_fail(&["notify", "--guest-query-id", "q1", "second"]);
+    assert!(err.contains("already answered"), "{err}");
+    let err = b.cli_fail(&[
+        "post",
+        "--guest-query-id",
+        "q2",
+        "--button",
+        "Undo=u:1",
+        "hi",
+    ]);
+    assert!(err.contains("cannot have buttons"), "{err}");
+    let err = b.cli_fail(&[
+        "ask",
+        "--guest-query-id",
+        "q3",
+        "--choice",
+        "yes=Yes",
+        "Ship it?",
+    ]);
+    assert!(err.contains("cannot have buttons"), "{err}");
     assert_eq!(b.tg.calls("answerGuestQuery").len(), 1);
 }
 
 #[test]
-fn notify_has_no_brownfam_prefix() {
+fn outgoing_messages_have_no_brownfam_prefix() {
     let b = Bridge::start();
     b.cli(&["notify", "Logged."]);
-    let sent = b.tg.wait_calls("sendMessage", 1);
+    b.cli(&["notify", &format!("--chat-id={GROUP_CHAT}"), "Group note."]);
+    b.cli(&["ask", "--choice", "yes=Yes", "Ship it?"]);
+    b.cli(&[
+        "ask",
+        &format!("--chat-id={GROUP_CHAT}"),
+        "--choice",
+        "yes=Yes",
+        "Ship it?",
+    ]);
+    b.cli(&["post", "--button", "Undo=u:1", "Posted."]);
+    let sent = b.tg.wait_calls("sendMessage", 5);
     assert_eq!(text(&sent[0]), "Logged.");
-    assert!(!text(&sent[0]).contains("[BrownFam]"));
+    assert_eq!(text(&sent[1]), "Group note.");
+    for call in &sent {
+        assert!(!text(call).contains("BrownFam"), "{call}");
+    }
 }
 
 #[test]
@@ -128,7 +148,7 @@ fn button_press_settles_message_and_hands_off_once() {
     b.tg.press_with(msg.clone(), ALLOWED, "u:abc123");
     // Press on the now-settled message (keyboard gone server side).
     b.tg.press(DM_CHAT, id, ALLOWED, "u:abc123");
-    assert_eq!(b.settled_handoffs().len(), 1);
+    assert_eq!(b.settled_handoffs(Via::Dm).len(), 1);
 
     // Late presses get no reply text.
     let answers = b.tg.calls("answerCallbackQuery");
@@ -145,7 +165,7 @@ fn button_press_by_stranger_is_refused() {
     b.tg.press(DM_CHAT, id, STRANGER, "u:abc123");
     let answers = b.tg.wait_calls("answerCallbackQuery", 1);
     assert_eq!(answers[0]["text"], "Not allowed.");
-    assert!(b.settled_handoffs().is_empty());
+    assert!(b.settled_handoffs(Via::Dm).is_empty());
     assert!(b.tg.calls("editMessageText").is_empty());
 }
 
@@ -163,7 +183,7 @@ fn group_button_press_is_single_use() {
     let msg = b.tg.bot_message(GROUP_CHAT, id);
     b.tg.press_with(msg.clone(), ALLOWED, "y");
     b.tg.press_with(msg, ALLOWED, "y");
-    let h = b.settled_handoffs();
+    let h = b.settled_handoffs(Via::Group);
     assert_eq!(h.len(), 1, "{h:?}");
     assert!(h[0].contains("group") && h[0].contains("action=button-pressed"));
 }
@@ -181,4 +201,32 @@ fn ask_with_choices_does_not_block_on_orca() {
         .as_array()
         .unwrap()
         .is_empty());
+}
+
+#[test]
+fn stranger_group_button_press_is_refused() {
+    let b = Bridge::start();
+    let out = b.cli(&[
+        "post",
+        &format!("--chat-id={GROUP_CHAT}"),
+        "--button",
+        "Yes=y",
+        "Ok?",
+    ]);
+    let id: i64 = out.trim().parse().unwrap();
+    b.tg.press(GROUP_CHAT, id, STRANGER, "y");
+    let answers = b.tg.wait_calls("answerCallbackQuery", 1);
+    assert_eq!(answers[0]["text"], "Not allowed.");
+    assert!(b.settled_handoffs(Via::Group).is_empty());
+    assert!(b.tg.calls("editMessageText").is_empty());
+}
+
+#[test]
+fn stranger_reply_to_bot_in_group_is_ignored() {
+    let b = Bridge::start();
+    b.cli(&["notify", &format!("--chat-id={GROUP_CHAT}"), "ping"]);
+    b.tg.wait_calls("sendMessage", 1);
+    let id = b.tg.last_message_id();
+    b.tg.reply_to_bot(GROUP_CHAT, STRANGER, "hi bot", id);
+    assert!(b.settled_handoffs(Via::Group).is_empty());
 }

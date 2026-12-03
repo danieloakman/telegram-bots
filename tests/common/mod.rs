@@ -256,21 +256,6 @@ impl FakeTelegram {
         })
         .unwrap_or_else(|| panic!("timed out waiting for {n} {method} call(s)"))
     }
-
-    /// Block until the daemon has handled and acked every queued update, plus a grace period
-    /// for the queued Orca job (use before asserting that something did NOT happen).
-    pub fn quiesce(&self) {
-        let (lock, cv) = &*self.inner;
-        // The daemon acks handled updates via the next getUpdates offset.
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let mut g = lock.lock().unwrap();
-        while !g.updates.is_empty() {
-            assert!(Instant::now() < deadline, "updates never consumed");
-            g = cv.wait_timeout(g, Duration::from_millis(50)).unwrap().0;
-        }
-        drop(g);
-        thread::sleep(Duration::from_millis(400));
-    }
 }
 
 fn rand_bump() -> i64 {
@@ -397,11 +382,49 @@ impl Bridge {
         })
     }
 
-    /// Wait for in-flight updates to be handled, then return the handoffs (negative checks).
-    pub fn settled_handoffs(&self) -> Vec<String> {
-        self.tg.quiesce();
-        self.handoffs()
+    /// For negative checks: send a sentinel from an allowed user through `via` (same Orca
+    /// queue as the action under test), wait for its handoff, and return every other handoff.
+    /// Updates are handled in order, so the sentinel arriving means earlier ones are done.
+    pub fn settled_handoffs(&self, via: Via) -> Vec<String> {
+        let tag = format!("sentinel-{}", rand_bump());
+        match via {
+            Via::Dm => self.tg.dm(ALLOWED, &tag),
+            Via::Group => self
+                .tg
+                .say(GROUP_CHAT, ALLOWED, &format!("@{BOT_USERNAME} {tag}")),
+            Via::Guest => self
+                .tg
+                .guest(555, ALLOWED, &format!("@{BOT_USERNAME} {tag}"), &tag),
+        }
+        poll(|| {
+            let h = self.handoffs();
+            h.iter().any(|m| m.contains(&tag)).then_some(h)
+        })
+        .expect("sentinel handoff")
+        .into_iter()
+        .filter(|m| !m.contains(&tag))
+        .collect()
     }
+
+    /// Run the CLI expecting failure; returns stderr.
+    pub fn cli_fail(&self, args: &[&str]) -> String {
+        let out = Command::new(env!("CARGO_BIN_EXE_telegram-bots"))
+            .args(["--instance", "fam"])
+            .args(args)
+            .env("TELEGRAM_BOTS_SOCKET", self.socket())
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "cli {args:?} unexpectedly succeeded");
+        String::from_utf8(out.stderr).unwrap()
+    }
+}
+
+/// Which Orca queue a sentinel uses.
+#[derive(Clone, Copy)]
+pub enum Via {
+    Dm,
+    Group,
+    Guest,
 }
 
 impl Drop for Bridge {

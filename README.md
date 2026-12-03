@@ -247,6 +247,34 @@ effort: failures are logged at warn and never affect the handoff. Default
 `"none"`. The CLI equivalent is `telegram-bots typing [--chat-id <id>]` (via
 the daemon socket, like `notify`); the indicator lasts about 5 seconds.
 
+#### File attachments
+
+Files sent to an Orca instance (document, photo, video, audio, voice, video
+note, sticker) reach the Orca bot like a normal message, with the caption as the
+text.
+
+- Same gates as text: allowed sender only (nothing is downloaded otherwise);
+  in groups only when the message @mentions the bot or replies to it; guest
+  queries work too. Forwards are ignored.
+- Photos: the largest size. Albums (`media_group_id`) are collected and
+  delivered as one message once no new item arrives for about a second; in a
+  group the album counts as addressed if any item is.
+- Files are downloaded with `getFile` into
+  `<state dir>/attachments/<chat>/<random id>/<sanitized name>`: one empty
+  directory per file, directory separators and leading dots stripped, mode
+  `0600`, never executed. The Orca bot must run on the same machine and be able
+  to read the state dir (`orca send --file` only works with `--item`, not with
+  the chat sends the bridge uses, so paths are passed in the body).
+- After the caption, each file adds one line with JSON-escaped values:
+  `attachment: {"path":"/…","kind":"document","name":"report.pdf","mime":"application/pdf","size":123}`.
+  Sender and chat are in the header.
+- Bot API limit: 20 MB. Larger files are not downloaded; the sender gets a
+  short reply and the Orca bot sees `attachment-rejected: {…,"reason":…}`
+  (guests get no reply, since that would use up their query id). A local Bot
+  API server (up to 2 GB) is not supported.
+- Directories older than 7 days are deleted at daemon start and hourly.
+- Sending files back to Telegram is not implemented.
+
 #### Button presses
 
 On an Orca instance, `ask --choice id=Label` posts the question with buttons and

@@ -191,6 +191,10 @@ impl Shared {
         }))
     }
 
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     pub fn offset(&self) -> Option<i64> {
         *self.offset.lock().expect("offset lock")
     }

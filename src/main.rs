@@ -1,4 +1,5 @@
 mod commands;
+mod files;
 mod ipc;
 mod orca;
 mod proc;

@@ -1,0 +1,413 @@
+//! Fake Telegram Bot API plus a daemon harness for end-to-end bridge tests.
+#![allow(dead_code)]
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde_json::{json, Value};
+
+pub const BOT_USERNAME: &str = "BrownFamBot";
+pub const ALLOWED: i64 = 42;
+pub const STRANGER: i64 = 7;
+pub const DM_CHAT: i64 = 42;
+pub const GROUP_CHAT: i64 = -100;
+
+#[derive(Default)]
+struct Inner {
+    updates: Vec<(i64, Value)>,
+    next_update: i64,
+    next_message: i64,
+    calls: Vec<(String, Value)>,
+    /// (chat_id, message_id) -> the bot's message as Telegram currently shows it.
+    messages: HashMap<(i64, i64), Value>,
+}
+
+/// In-process Bot API: serves getUpdates/getMe/send*/edit*/answer*, records every call.
+#[derive(Clone)]
+pub struct FakeTelegram {
+    inner: Arc<(Mutex<Inner>, Condvar)>,
+    pub url: String,
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+fn chat(id: i64) -> Value {
+    let kind = if id < 0 { "supergroup" } else { "private" };
+    json!({"id": id, "type": kind})
+}
+
+fn user(id: i64) -> Value {
+    json!({"id": id, "is_bot": false, "first_name": format!("u{id}")})
+}
+
+impl FakeTelegram {
+    pub fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let fake = Self {
+            inner: Arc::new((Mutex::new(Inner::default()), Condvar::new())),
+            url,
+        };
+        let server = fake.clone();
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let server = server.clone();
+                thread::spawn(move || server.serve(stream));
+            }
+        });
+        fake
+    }
+
+    fn serve(&self, mut stream: TcpStream) {
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                return;
+            }
+            let path = line.split_whitespace().nth(1).unwrap_or("").to_string();
+            let mut len = 0usize;
+            loop {
+                let mut header = String::new();
+                reader.read_line(&mut header).unwrap();
+                let header = header.trim_end().to_ascii_lowercase();
+                if header.is_empty() {
+                    break;
+                }
+                if let Some(v) = header.strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; len];
+            reader.read_exact(&mut body).unwrap();
+            let params: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let method = path.rsplit('/').next().unwrap_or("").to_string();
+            let reply = self.handle(&method, params);
+            let out = json!({"ok": true, "result": reply}).to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{out}",
+                out.len()
+            );
+            if stream.write_all(resp.as_bytes()).is_err() {
+                return;
+            }
+        }
+    }
+
+    fn handle(&self, method: &str, params: Value) -> Value {
+        let (lock, cv) = &*self.inner;
+        if method == "getUpdates" {
+            let offset = params["offset"].as_i64().unwrap_or(0);
+            let deadline = Instant::now() + Duration::from_millis(300);
+            let mut g = lock.lock().unwrap();
+            g.updates.retain(|(id, _)| *id >= offset);
+            while g.updates.is_empty() && Instant::now() < deadline {
+                g = cv.wait_timeout(g, Duration::from_millis(50)).unwrap().0;
+            }
+            return Value::Array(g.updates.iter().map(|(_, u)| u.clone()).collect());
+        }
+        let mut g = lock.lock().unwrap();
+        g.calls.push((method.to_string(), params.clone()));
+        cv.notify_all();
+        match method {
+            "getMe" => {
+                json!({"id": 99, "is_bot": true, "first_name": "Fam", "username": BOT_USERNAME})
+            }
+            "sendMessage" => {
+                g.next_message += 1;
+                let id = g.next_message;
+                let chat_id = params["chat_id"].as_i64().unwrap();
+                let msg = json!({
+                    "message_id": id, "date": now(), "chat": chat(chat_id),
+                    "from": {"id": 99, "is_bot": true, "first_name": "Fam", "username": BOT_USERNAME},
+                    "text": params["text"], "reply_markup": params.get("reply_markup"),
+                });
+                g.messages.insert((chat_id, id), msg.clone());
+                msg
+            }
+            "editMessageText" => {
+                let key = (
+                    params["chat_id"].as_i64().unwrap_or(0),
+                    params["message_id"].as_i64().unwrap_or(0),
+                );
+                if let Some(msg) = g.messages.get_mut(&key) {
+                    msg["text"] = params["text"].clone();
+                    msg["reply_markup"] =
+                        params.get("reply_markup").cloned().unwrap_or(Value::Null);
+                    return msg.clone();
+                }
+                json!(true)
+            }
+            "answerGuestQuery" => json!({"inline_message_id": "inl1"}),
+            _ => json!(true),
+        }
+    }
+
+    fn push(&self, mut update: Value) {
+        let (lock, cv) = &*self.inner;
+        let mut g = lock.lock().unwrap();
+        g.next_update += 1;
+        update["update_id"] = json!(g.next_update);
+        let id = g.next_update;
+        g.updates.push((id, update));
+        cv.notify_all();
+    }
+
+    fn message(&self, chat_id: i64, from: i64, text: &str, extra: Value) -> Value {
+        let mut m = json!({
+            "message_id": 1000 + self.inner.0.lock().unwrap().updates.len() as i64 + rand_bump(),
+            "date": now(), "chat": chat(chat_id), "from": user(from), "text": text,
+        });
+        for (k, v) in extra.as_object().into_iter().flatten() {
+            m[k] = v.clone();
+        }
+        m
+    }
+
+    /// A text message in a private chat (chat id = user id) or group (negative chat id).
+    pub fn say(&self, chat_id: i64, from: i64, text: &str) {
+        self.push(json!({"message": self.message(chat_id, from, text, json!({}))}));
+    }
+
+    pub fn dm(&self, from: i64, text: &str) {
+        self.say(from, from, text);
+    }
+
+    /// Group message replying to a message the bot sent.
+    pub fn reply_to_bot(&self, chat_id: i64, from: i64, text: &str, bot_message_id: i64) {
+        let reply = self
+            .inner
+            .0
+            .lock()
+            .unwrap()
+            .messages
+            .get(&(chat_id, bot_message_id))
+            .cloned()
+            .expect("known bot message");
+        let m = self.message(chat_id, from, text, json!({"reply_to_message": reply}));
+        self.push(json!({"message": m}));
+    }
+
+    /// Guest-mode query: the user @mentions the bot in a chat it is not in.
+    pub fn guest(&self, chat_id: i64, from: i64, text: &str, query_id: &str) {
+        let m = self.message(chat_id, from, text, json!({"guest_query_id": query_id}));
+        self.push(json!({"guest_message": m}));
+    }
+
+    /// Press a button on the bot's message as Telegram shows it now (keyboard as currently set).
+    pub fn press(&self, chat_id: i64, message_id: i64, from: i64, data: &str) {
+        let msg = self.bot_message(chat_id, message_id);
+        self.press_with(msg, from, data);
+    }
+
+    /// Press with a snapshot taken earlier (a stale client that still shows the keyboard).
+    pub fn press_with(&self, message: Value, from: i64, data: &str) {
+        let id = format!("cb{}", self.inner.0.lock().unwrap().next_update + 1);
+        self.push(json!({"callback_query": {
+            "id": id, "from": user(from), "chat_instance": "ci", "data": data, "message": message,
+        }}));
+    }
+
+    pub fn last_message_id(&self) -> i64 {
+        self.inner.0.lock().unwrap().next_message
+    }
+
+    pub fn bot_message(&self, chat_id: i64, message_id: i64) -> Value {
+        self.inner
+            .0
+            .lock()
+            .unwrap()
+            .messages
+            .get(&(chat_id, message_id))
+            .cloned()
+            .expect("known bot message")
+    }
+
+    /// All recorded calls to `method`, oldest first.
+    pub fn calls(&self, method: &str) -> Vec<Value> {
+        self.inner
+            .0
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .filter(|(m, _)| m == method)
+            .map(|(_, p)| p.clone())
+            .collect()
+    }
+
+    pub fn wait_calls(&self, method: &str, n: usize) -> Vec<Value> {
+        poll(|| {
+            let c = self.calls(method);
+            (c.len() >= n).then_some(c)
+        })
+        .unwrap_or_else(|| panic!("timed out waiting for {n} {method} call(s)"))
+    }
+
+    /// Block until the daemon has handled and acked every queued update, plus a grace period
+    /// for the queued Orca job (use before asserting that something did NOT happen).
+    pub fn quiesce(&self) {
+        let (lock, cv) = &*self.inner;
+        // The daemon acks handled updates via the next getUpdates offset.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut g = lock.lock().unwrap();
+        while !g.updates.is_empty() {
+            assert!(Instant::now() < deadline, "updates never consumed");
+            g = cv.wait_timeout(g, Duration::from_millis(50)).unwrap().0;
+        }
+        drop(g);
+        thread::sleep(Duration::from_millis(400));
+    }
+}
+
+fn rand_bump() -> i64 {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    static N: AtomicI64 = AtomicI64::new(0);
+    N.fetch_add(1, Ordering::Relaxed)
+}
+
+pub fn poll<T>(mut f: impl FnMut() -> Option<T>) -> Option<T> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if let Some(v) = f() {
+            return Some(v);
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    None
+}
+
+const FAKE_ORCA: &str = r#"#!/bin/sh
+D="$FAKE_ORCA_DIR"
+cat > "$D/stdin"
+{ cat "$D/stdin"; echo "-----"; } >> "$D/handoffs"
+echo '{"ok":true,"result":{"chatId":"c1"}}'
+"#;
+
+fn shared_orca() -> &'static Path {
+    static SCRIPT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    SCRIPT.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("tb-fake-orca-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("orca");
+        fs::write(&path, FAKE_ORCA).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    })
+}
+
+/// A real daemon process wired to a `FakeTelegram` and a fake Orca CLI.
+pub struct Bridge {
+    pub tg: FakeTelegram,
+    dir: PathBuf,
+    child: Child,
+}
+
+impl Bridge {
+    pub fn start() -> Self {
+        Self::start_with(true)
+    }
+
+    pub fn start_with(guest_mode: bool) -> Self {
+        let tg = FakeTelegram::start();
+        let dir = std::env::temp_dir().join(format!(
+            "tb-bridge-{}-{}",
+            std::process::id(),
+            rand_bump() + now() as i64
+        ));
+        fs::create_dir_all(dir.join("state")).unwrap();
+        fs::write(dir.join("token"), "TESTTOKEN").unwrap();
+        let settings = json!({
+            "instance": "fam", "chatIds": [DM_CHAT], "allowedUserIds": [ALLOWED],
+            "guestMode": guest_mode, "orca": {"bot": "BrownFam", "timeoutSec": 10},
+        });
+        fs::write(dir.join("settings.json"), settings.to_string()).unwrap();
+        let child = Command::new(env!("CARGO_BIN_EXE_telegram-bots"))
+            .args(["--instance", "fam", "daemon"])
+            .env("TELEGRAM_BOTS_API_URL", &tg.url)
+            .env("TELEGRAM_BOTS_TOKEN_FILE", dir.join("token"))
+            .env("TELEGRAM_BOTS_SETTINGS", dir.join("settings.json"))
+            .env("STATE_DIRECTORY", dir.join("state"))
+            .env("TELEGRAM_BOTS_SOCKET", dir.join("sock"))
+            .env("TELEGRAM_BOTS_ORCA_CLI", shared_orca())
+            .env("FAKE_ORCA_DIR", &dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let bridge = Self { tg, dir, child };
+        poll(|| bridge.dir.join("sock").exists().then_some(())).expect("daemon control socket");
+        bridge.tg.wait_calls("getMe", 1);
+        bridge
+    }
+
+    pub fn socket(&self) -> PathBuf {
+        self.dir.join("sock")
+    }
+
+    /// Run the CLI against the daemon (e.g. `post`, `notify`); returns stdout.
+    pub fn cli(&self, args: &[&str]) -> String {
+        let out = Command::new(env!("CARGO_BIN_EXE_telegram-bots"))
+            .args(["--instance", "fam"])
+            .args(args)
+            .env("TELEGRAM_BOTS_SOCKET", self.dir.join("sock"))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "cli {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    /// Handoffs delivered to the Orca bot so far.
+    pub fn handoffs(&self) -> Vec<String> {
+        fs::read_to_string(self.dir.join("handoffs"))
+            .unwrap_or_default()
+            .split("-----\n")
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+
+    pub fn wait_handoffs(&self, n: usize) -> Vec<String> {
+        poll(|| {
+            let h = self.handoffs();
+            (h.len() >= n).then_some(h)
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "timed out waiting for {n} handoff(s), have {:?}",
+                self.handoffs()
+            )
+        })
+    }
+
+    /// Wait for in-flight updates to be handled, then return the handoffs (negative checks).
+    pub fn settled_handoffs(&self) -> Vec<String> {
+        self.tg.quiesce();
+        self.handoffs()
+    }
+}
+
+impl Drop for Bridge {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}

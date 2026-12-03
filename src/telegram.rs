@@ -19,6 +19,15 @@ use crate::ipc::{AskChoice, Button};
 const TEXT_LIMIT: usize = 3500;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(70);
 
+/// Bot API origin; `TELEGRAM_BOTS_API_URL` points the daemon at a fake server in tests.
+fn api_base() -> String {
+    std::env::var("TELEGRAM_BOTS_API_URL")
+        .ok()
+        .map(|url| url.trim_end_matches('/').to_string())
+        .filter(|url| !url.is_empty())
+        .unwrap_or_else(|| "https://api.telegram.org".into())
+}
+
 pub struct Telegram {
     bot: Bot,
 }
@@ -40,7 +49,7 @@ impl Telegram {
         );
         Self {
             bot: Bot::builder()
-                .api_url(format!("https://api.telegram.org/bot{token}"))
+                .api_url(format!("{}/bot{token}", api_base()))
                 .request_agent(agent)
                 .build(),
         }

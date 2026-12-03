@@ -51,13 +51,34 @@ pub fn mime_for(path: &Path) -> &'static str {
     }
 }
 
-/// Resolve `path` and require it to sit inside one of `roots`; returns the canonical path.
-pub fn resolve_sendable(path: &str, roots: &[PathBuf]) -> Result<PathBuf, String> {
+/// A file opened for upload: the handle pins the inode that passed every check.
+pub struct Sendable {
+    pub file: fs::File,
+    /// Canonical path of the opened inode (for its name and mime).
+    pub real: PathBuf,
+    pub size: u64,
+}
+
+/// Open `path` (no final symlink, no blocking on FIFOs), then check on the handle that it
+/// resolves inside one of `roots` and is a regular, non-empty file within the upload limit.
+/// Later swaps of the path cannot change what is sent.
+pub fn open_sendable(path: &str, roots: &[PathBuf]) -> Result<Sendable, String> {
+    use std::os::unix::fs::OpenOptionsExt;
     let given = Path::new(path);
     if !given.is_absolute() {
         return Err(format!("file path must be absolute: {path}"));
     }
-    let real = fs::canonicalize(given).map_err(|err| format!("cannot read {path}: {err}"))?;
+    let canonical = fs::canonicalize(given).map_err(|err| format!("cannot read {path}: {err}"))?;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc_flags())
+        .open(&canonical)
+        .map_err(|err| format!("cannot read {path}: {err}"))?;
+    let fd_path = format!(
+        "/proc/self/fd/{}",
+        std::os::unix::io::AsRawFd::as_raw_fd(&file)
+    );
+    let real = fs::read_link(&fd_path).map_err(|err| format!("cannot verify {path}: {err}"))?;
     let allowed = roots
         .iter()
         .filter_map(|r| fs::canonicalize(r).ok())
@@ -68,7 +89,9 @@ pub fn resolve_sendable(path: &str, roots: &[PathBuf]) -> Result<PathBuf, String
              orca.sendDirs)"
         ));
     }
-    let meta = fs::metadata(&real).map_err(|err| format!("cannot read {path}: {err}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|err| format!("cannot read {path}: {err}"))?;
     if !meta.is_file() {
         return Err(format!("{path} is not a regular file"));
     }
@@ -82,7 +105,39 @@ pub fn resolve_sendable(path: &str, roots: &[PathBuf]) -> Result<PathBuf, String
             megabytes(MAX_UPLOAD_BYTES)
         ));
     }
-    Ok(real)
+    Ok(Sendable {
+        file,
+        real,
+        size: meta.len(),
+    })
+}
+
+/// `O_NOFOLLOW | O_NONBLOCK` (Linux values; the daemon is Linux-only, see `/proc` use).
+fn libc_flags() -> i32 {
+    0o400000 | 0o4000
+}
+
+/// Reject a `sendDirs` entry that is not absolute or overlaps `protected` paths (state dir,
+/// token file, settings file, socket) other than inside the attachments dir.
+pub fn check_send_dir(dir: &str, protected: &[PathBuf], attachments: &Path) -> Result<(), String> {
+    if !Path::new(dir).is_absolute() {
+        return Err(format!("orca.sendDirs entry must be absolute: {dir}"));
+    }
+    let real = fs::canonicalize(dir).map_err(|err| format!("orca.sendDirs entry {dir}: {err}"))?;
+    let att = fs::canonicalize(attachments).unwrap_or_else(|_| attachments.to_path_buf());
+    if real.starts_with(&att) {
+        return Ok(());
+    }
+    for p in protected {
+        let p = fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+        if real.starts_with(&p) || p.starts_with(&real) {
+            return Err(format!(
+                "orca.sendDirs entry {dir} overlaps protected path {}",
+                p.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Longest local filename in bytes (filesystems cap a component at 255).
@@ -335,5 +390,26 @@ mod tests {
             size: 3,
         };
         assert_eq!(describe(&saved).lines().count(), 1);
+    }
+
+    #[test]
+    fn send_dir_may_not_expose_state_or_secrets() {
+        let base = std::env::temp_dir().join(format!("tb-sd-{}", std::process::id()));
+        let state = base.join("state");
+        let att = state.join("attachments");
+        let ok = base.join("out");
+        fs::create_dir_all(&att).unwrap();
+        fs::create_dir_all(&ok).unwrap();
+        let token = base.join("token");
+        fs::write(&token, "t").unwrap();
+        let prot = vec![state.clone(), token.clone()];
+        let s = |p: &Path| p.to_str().unwrap().to_string();
+        assert!(check_send_dir(&s(&ok), &prot, &att).is_ok());
+        assert!(check_send_dir(&s(&att), &prot, &att).is_ok());
+        assert!(check_send_dir(&s(&state), &prot, &att).is_err());
+        assert!(check_send_dir(&s(&base), &prot, &att).is_err());
+        assert!(check_send_dir("/", &prot, &att).is_err());
+        assert!(check_send_dir("rel", &prot, &att).is_err());
+        let _ = fs::remove_dir_all(&base);
     }
 }

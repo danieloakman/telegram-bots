@@ -31,6 +31,8 @@ fn png_goes_as_photo_with_caption() {
 #[test]
 fn pdf_and_forced_document_go_as_documents() {
     let b = Bridge::start();
+    b.tg.say(GROUP_CHAT, ALLOWED, &format!("@{BOT_USERNAME} hi"));
+    b.wait_handoffs(1);
     let pdf = put(&b, "r.pdf", b"%PDF");
     let png = put(&b, "p.png", b"PNG");
     b.cli(&["send-file", "--chat-id", "-100", &pdf]);
@@ -112,4 +114,26 @@ fn guest_chats_are_rejected() {
     let path = put(&b, "a.pdf", b"x");
     let err = b.cli_fail(&["send-file", "--chat-id", "555", &path]);
     assert!(err.contains("guest"), "{err}");
+}
+
+#[test]
+fn unknown_chats_are_refused() {
+    let b = Bridge::start();
+    let path = put(&b, "a.pdf", b"x");
+    let err = b.cli_fail(&["send-file", "--chat-id", "999", &path]);
+    assert!(err.contains("not a configured or known chat"), "{err}");
+    let err = b.cli_fail(&["send-file", "--chat-id", "-100", &path]);
+    assert!(err.contains("not a configured or known chat"), "{err}");
+    assert!(b.tg.calls("sendDocument").is_empty());
+}
+
+#[test]
+fn photo_over_10mb_is_sent_as_document() {
+    let b = Bridge::start();
+    let path = put(&b, "big.png", b"");
+    let f = fs::OpenOptions::new().write(true).open(&path).unwrap();
+    f.set_len(10_000_001).unwrap();
+    b.cli(&["send-file", "--chat-id", "42", &path]);
+    b.tg.wait_calls("sendDocument", 1);
+    assert!(b.tg.calls("sendPhoto").is_empty());
 }

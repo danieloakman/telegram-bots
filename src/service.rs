@@ -1387,14 +1387,35 @@ impl App {
             None => self.primary_chat()?,
         };
         reject_guest_chat(state, chat_id)?;
+        let known = self.settings.chat_ids.contains(&chat_id)
+            || self.settings.allowed_chat_ids.contains(&chat_id)
+            || state.orca_chat(chat_id).is_some();
+        if !known {
+            return Err(format!("chat {chat_id} is not a configured or known chat"));
+        }
         let mut roots = vec![state.dir().join(ATTACHMENTS_DIR)];
         if let Some(orca) = &self.settings.orca {
             roots.extend(orca.send_dirs.iter().map(PathBuf::from));
         }
-        let real = files::resolve_sendable(path, &roots)?;
-        let size = std::fs::metadata(&real).map(|m| m.len()).unwrap_or(0);
-        let photo = !as_document && files::is_photo_mime(&real) && size <= files::MAX_PHOTO_BYTES;
-        self.telegram.send_file(chat_id, &real, caption, photo)
+        let sendable = files::open_sendable(path, &roots)?;
+        let photo = !as_document
+            && files::is_photo_mime(&sendable.real)
+            && sendable.size <= files::MAX_PHOTO_BYTES;
+        // Upload via a symlink to the open handle: keeps the filename, pins the inode.
+        let name = sendable.real.file_name().ok_or("file has no name")?;
+        let tmp = state
+            .dir()
+            .join("send-tmp")
+            .join(Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&tmp).map_err(|err| format!("creating temp dir: {err}"))?;
+        let link = tmp.join(name);
+        let fd = std::os::unix::io::AsRawFd::as_raw_fd(&sendable.file);
+        let result = std::os::unix::fs::symlink(format!("/proc/self/fd/{fd}"), &link)
+            .map_err(|err| format!("linking file: {err}"))
+            .and_then(|()| self.telegram.send_file(chat_id, &link, caption, photo));
+        let _ = std::fs::remove_dir_all(&tmp);
+        drop(sendable);
+        result
     }
 
     /// True when free-form messages (and button presses) go to an Orca bot.
@@ -1826,6 +1847,13 @@ mod tests {
             &dir,
             "[telegram fam chat=1 user=42 guest guest_query_id=gq-1]\nhi there\n",
         );
+        // The link is stored after the send returns, so wait for it.
+        for _ in 0..400 {
+            if state.orca_chat(crate::orca::GUEST_KEY).is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
         assert_eq!(
             state.orca_chat(crate::orca::GUEST_KEY).as_deref(),
             Some("c-new")

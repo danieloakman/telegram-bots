@@ -338,6 +338,18 @@ fn run_daemon(instance: Option<String>) -> Result<(), String> {
         );
     }
     let state_dir = env_var("STATE_DIRECTORY")?;
+    if let Some(orca) = &settings.orca {
+        let mut protected = vec![PathBuf::from(&state_dir), PathBuf::from(&token_path)];
+        protected.extend(
+            std::env::var("TELEGRAM_BOTS_SETTINGS")
+                .ok()
+                .map(PathBuf::from),
+        );
+        let attachments = Path::new(&state_dir).join("attachments");
+        for dir in &orca.send_dirs {
+            files::check_send_dir(dir, &protected, &attachments)?;
+        }
+    }
     let state = Shared::load(Path::new(&state_dir))?;
     let socket = socket_path(Some(&instance), /* prefer_state_directory */ true)?;
     let orca = match &settings.orca {

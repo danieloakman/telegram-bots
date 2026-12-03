@@ -3,6 +3,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -31,7 +32,26 @@ pub struct App {
     bot_identity: Mutex<IdentityCache>,
     /// Media-group items waiting for the rest of their album, keyed (chat, media_group_id).
     albums: Mutex<HashMap<(i64, String), Album>>,
+    /// Chats with a running typing refresher, mapped to the run's token (see `typing_start`).
+    typing: Mutex<HashMap<i64, u64>>,
+    /// Refresh interval and cap (defaults `TYPING_REFRESH`/`TYPING_CAP`; env override for tests).
+    typing_timing: (Duration, Duration),
 }
+
+/// Source of typing-run tokens; never reused, so a stale refresher can never match a new run.
+static TYPING_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+fn env_ms(name: &str, default: Duration) -> Duration {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map_or(default, Duration::from_millis)
+}
+
+/// Telegram drops a typing indicator after ~5 s; refresh a bit sooner.
+const TYPING_REFRESH: Duration = Duration::from_secs(4);
+/// Longest the indicator is kept alive without a reply.
+const TYPING_CAP: Duration = Duration::from_secs(300);
 
 /// Quiet time after the last item before an album is delivered.
 const ALBUM_QUIET: Duration = Duration::from_millis(1200);
@@ -121,7 +141,53 @@ impl App {
             orca_queues: Mutex::new(HashMap::new()),
             bot_identity: Mutex::new(IdentityCache::default()),
             albums: Mutex::new(HashMap::new()),
+            typing: Mutex::new(HashMap::new()),
+            typing_timing: (
+                env_ms("TELEGRAM_BOTS_TYPING_REFRESH_MS", TYPING_REFRESH),
+                env_ms("TELEGRAM_BOTS_TYPING_CAP_MS", TYPING_CAP),
+            ),
         }
+    }
+
+    /// Keep "typing..." showing in `chat_id` until `typing_stop`, a send error or the cap.
+    /// A newer start for the same chat replaces the running one.
+    fn typing_start(self: &Arc<Self>, chat_id: i64) {
+        let token = {
+            let mut map = self.typing.lock().expect("typing lock");
+            let token = TYPING_TOKEN.fetch_add(1, Ordering::Relaxed);
+            map.insert(chat_id, token);
+            token
+        };
+        let app = Arc::clone(self);
+        thread::spawn(move || {
+            let (refresh, cap) = app.typing_timing;
+            let started = Instant::now();
+            loop {
+                if let Err(err) = app.telegram.typing(chat_id) {
+                    log::warn!("orca: typing failed chat_id={chat_id}: {err}");
+                    break;
+                }
+                let wake = Instant::now() + refresh;
+                while Instant::now() < wake {
+                    thread::sleep(Duration::from_millis(100));
+                    if app.typing.lock().expect("typing lock").get(&chat_id) != Some(&token) {
+                        return;
+                    }
+                }
+                if started.elapsed() >= cap {
+                    break;
+                }
+            }
+            let mut map = app.typing.lock().expect("typing lock");
+            if map.get(&chat_id) == Some(&token) {
+                map.remove(&chat_id);
+            }
+        });
+    }
+
+    /// Stop the typing refresher for `chat_id` (reply sent or handoff failed).
+    fn typing_stop(&self, chat_id: i64) {
+        self.typing.lock().expect("typing lock").remove(&chat_id);
     }
 
     /// Long-poll Telegram. Takes `Arc<Self>` so slash/default commands can run on a
@@ -785,9 +851,7 @@ impl App {
                 .as_ref()
                 .is_some_and(|o| o.ack == OrcaAck::Typing)
         {
-            if let Err(err) = self.telegram.typing(chat_id) {
-                log::warn!("orca: typing ack failed chat_id={chat_id}: {err}");
-            }
+            self.typing_start(chat_id);
         }
         let job = OrcaJob {
             chat_id,
@@ -817,23 +881,31 @@ impl App {
         let Some(orca) = &self.orca else { return };
         let chat_id = job.chat_id;
         let guest = job.guest_query_id.as_deref();
-        let text = if job.files.is_empty() {
-            job.text.clone()
+        let (tokens, text) = if job.files.is_empty() {
+            (Vec::new(), job.text.clone())
         } else {
             match self.with_attachments(&job, state) {
-                Some(text) => text,
-                None => return,
+                Some(out) => out,
+                None => {
+                    self.typing_stop(chat_id);
+                    return;
+                }
             }
         };
-        match orca.deliver(
+        let result = orca.deliver_with_files(
             state,
             chat_id,
             job.user_id,
             job.group,
             job.action,
             guest,
+            &tokens,
             &text,
-        ) {
+        );
+        if result.is_err() {
+            self.typing_stop(chat_id);
+        }
+        match result {
             Ok(Notice::None) => log::info!("orca: handed off chat_id={chat_id}"),
             Ok(notice) => {
                 log::warn!("orca: handed off chat_id={chat_id} with {notice:?}");
@@ -857,10 +929,11 @@ impl App {
         }
     }
 
-    /// Download the job's files and append one `attachment:` line per file to the text.
+    /// Download the job's files. Returns one header token per delivered file and the text, with
+    /// an `attachment-rejected:` line per rejected file appended.
     /// Rejected files get a reply to the sender (not for guests, whose query id must stay
     /// free for the agent) and an `attachment-rejected:` line. `None` means nothing to hand over.
-    fn with_attachments(&self, job: &OrcaJob, state: &Shared) -> Option<String> {
+    fn with_attachments(&self, job: &OrcaJob, state: &Shared) -> Option<(Vec<String>, String)> {
         let chat_id = job.chat_id;
         let guest = job.guest_query_id.as_deref();
         let chat_dir = state.dir().join(ATTACHMENTS_DIR).join(if guest.is_some() {
@@ -868,6 +941,7 @@ impl App {
         } else {
             chat_id.to_string()
         });
+        let mut tokens = Vec::new();
         let mut lines = Vec::new();
         let mut delivered = 0;
         let started = Instant::now();
@@ -897,7 +971,7 @@ impl App {
             match result {
                 Ok(saved) => {
                     delivered += 1;
-                    lines.push(files::describe(&saved));
+                    tokens.push(files::describe(&saved));
                 }
                 Err((reason, reply)) => {
                     log::warn!(
@@ -915,11 +989,13 @@ impl App {
             return None;
         }
         let block = lines.join("\n");
-        Some(if job.text.is_empty() {
-            block
-        } else {
-            format!("{}\n\n{block}", files::neutralize_caption(&job.text))
-        })
+        let caption = files::neutralize_caption(&job.text);
+        let text = match (caption.is_empty(), block.is_empty()) {
+            (_, true) => caption,
+            (true, false) => block,
+            (false, false) => format!("{caption}\n\n{block}"),
+        };
+        Some((tokens, text))
     }
 
     /// Download one file into its own fresh directory under `chat_dir`.
@@ -1257,6 +1333,8 @@ impl App {
         }
         if let Err(err) = self.telegram.send(chat_id, text, None) {
             log::error!("send failed: {err}");
+        } else {
+            self.typing_stop(chat_id);
         }
     }
 
@@ -1303,7 +1381,9 @@ impl App {
             None => self.primary_chat()?,
         };
         reject_guest_chat(state, chat_id)?;
-        self.telegram.send(chat_id, &body, None).map(Some)
+        let id = self.telegram.send(chat_id, &body, None)?;
+        self.typing_stop(chat_id);
+        Ok(Some(id))
     }
 
     /// Answer a guest query. A guest chat is not one the bot can send to, so a second
@@ -1369,7 +1449,11 @@ impl App {
                 self.telegram.edit(&target, text, markup)?;
                 Ok(Some(message_id))
             }
-            None => self.telegram.send(chat_id, text, markup).map(Some),
+            None => {
+                let id = self.telegram.send(chat_id, text, markup)?;
+                self.typing_stop(chat_id);
+                Ok(Some(id))
+            }
         }
     }
 
@@ -1415,6 +1499,9 @@ impl App {
             .and_then(|()| self.telegram.send_file(chat_id, &link, caption, photo));
         let _ = std::fs::remove_dir_all(&tmp);
         drop(sendable);
+        if result.is_ok() {
+            self.typing_stop(chat_id);
+        }
         result
     }
 
@@ -1507,6 +1594,7 @@ impl App {
             return Ok((None, Some(inline_id)));
         }
         let message_id = self.telegram.send(chat_id, body, markup)?;
+        self.typing_stop(chat_id);
         Ok((Some(message_id), None))
     }
 

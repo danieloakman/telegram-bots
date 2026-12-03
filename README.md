@@ -246,9 +246,11 @@ services.telegram-bots.instances.brown-fam = {
   `timeoutSec` applies to each Orca CLI call (the send, and each chat lookup).
 
 `orca.ack = "typing"` makes the daemon send a Telegram typing indicator as soon
-as an accepted private message is queued for Orca (before the handoff). Best
-effort: failures are logged at warn and never affect the handoff. Default
-`"none"`. The CLI equivalent is `telegram-bots typing [--chat-id <id>]` (via
+as an accepted message is queued for Orca (before the handoff) and refreshes it
+every 4 s (Telegram drops it after about 5 s) until the bot sends a message to
+that chat (`post`, `notify`, `ask`, `send-file`), the handoff fails, a refresh
+fails, or 5 minutes pass. Best effort: failures are logged at warn and never
+affect the handoff. Default `"none"`. The CLI equivalent is `telegram-bots typing [--chat-id <id>]` (via
 the daemon socket, like `notify`); the indicator lasts about 5 seconds.
 
 #### File attachments
@@ -269,14 +271,14 @@ text.
   `0600`, never executed. The Orca bot must run on the same machine and be able
   to read the state dir (`orca send --file` only works with `--item`, not with
   the chat sends the bridge uses, so paths are passed in the body).
-- After the caption, each file adds one line with JSON-escaped values:
-  `attachment: {"path":"/…","kind":"document","name":"report.pdf","mime":"application/pdf","size":123}`.
-  Sender and chat are in the header.
+- Each file is a token in the `[telegram ...]` header, after the other fields:
+  `photo=/…/photo.jpg image/jpeg 77KB` (`kind=path mime size`; mime is omitted
+  when unknown; a path with a space or bracket is JSON-quoted).
 - Bot API limit: 20 MB. Larger files are not downloaded; the sender gets a
-  short reply and the Orca bot sees `attachment-rejected: {…,"reason":…}`
+  short reply and the Orca bot sees an `attachment-rejected: {…,"reason":…}` line in the body
   (guests get no reply, since that would use up their query id). A local Bot
   API server (up to 2 GB) is not supported.
-- Per message: at most 60 MB and 120 s of downloads; further files are rejected with a note. Caption lines starting with `attachment` get a leading backslash so they cannot pose as file entries.
+- Per message: at most 60 MB and 120 s of downloads; further files are rejected with a note. Caption lines starting with `attachment` get a leading backslash so they cannot pose as rejection lines.
 - Directories older than 7 days are deleted at daemon start and hourly.
 
 #### Sending files back

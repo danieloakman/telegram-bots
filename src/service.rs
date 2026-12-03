@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
@@ -1371,6 +1371,30 @@ impl App {
             }
             None => self.telegram.send(chat_id, text, markup).map(Some),
         }
+    }
+
+    /// Upload a file to a chat. Only files under the attachments dir or `orca.sendDirs`.
+    pub fn send_file(
+        &self,
+        state: &Shared,
+        chat_id: Option<i64>,
+        path: &str,
+        caption: Option<&str>,
+        as_document: bool,
+    ) -> Result<i32, String> {
+        let chat_id = match chat_id {
+            Some(id) => id,
+            None => self.primary_chat()?,
+        };
+        reject_guest_chat(state, chat_id)?;
+        let mut roots = vec![state.dir().join(ATTACHMENTS_DIR)];
+        if let Some(orca) = &self.settings.orca {
+            roots.extend(orca.send_dirs.iter().map(PathBuf::from));
+        }
+        let real = files::resolve_sendable(path, &roots)?;
+        let size = std::fs::metadata(&real).map(|m| m.len()).unwrap_or(0);
+        let photo = !as_document && files::is_photo_mime(&real) && size <= files::MAX_PHOTO_BYTES;
+        self.telegram.send_file(chat_id, &real, caption, photo)
     }
 
     /// True when free-form messages (and button presses) go to an Orca bot.

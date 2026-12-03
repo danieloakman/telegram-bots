@@ -17,6 +17,74 @@ pub const MESSAGE_TIME: Duration = Duration::from_secs(120);
 /// How long downloaded files are kept.
 pub const RETENTION: Duration = Duration::from_secs(7 * 24 * 3600);
 
+/// Bot API upload limit for `sendDocument`/`sendPhoto` (decimal, to stay under it).
+pub const MAX_UPLOAD_BYTES: u64 = 50_000_000;
+
+/// Bot API `sendPhoto` size limit; bigger images go as documents.
+pub const MAX_PHOTO_BYTES: u64 = 10_000_000;
+
+/// True when the mime type is one `sendPhoto` accepts.
+pub fn is_photo_mime(path: &Path) -> bool {
+    matches!(mime_for(path), "image/jpeg" | "image/png" | "image/webp")
+}
+
+/// Mime type guessed from the extension; `application/octet-stream` when unknown.
+pub fn mime_for(path: &Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "pdf" => "application/pdf",
+        "txt" | "log" | "md" => "text/plain",
+        "json" => "application/json",
+        "csv" => "text/csv",
+        "zip" => "application/zip",
+        "mp4" => "video/mp4",
+        "mp3" => "audio/mpeg",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Resolve `path` and require it to sit inside one of `roots`; returns the canonical path.
+pub fn resolve_sendable(path: &str, roots: &[PathBuf]) -> Result<PathBuf, String> {
+    let given = Path::new(path);
+    if !given.is_absolute() {
+        return Err(format!("file path must be absolute: {path}"));
+    }
+    let real = fs::canonicalize(given).map_err(|err| format!("cannot read {path}: {err}"))?;
+    let allowed = roots
+        .iter()
+        .filter_map(|r| fs::canonicalize(r).ok())
+        .any(|r| real.starts_with(&r));
+    if !allowed {
+        return Err(format!(
+            "{path} is outside the directories the bot may send from (attachments dir and \
+             orca.sendDirs)"
+        ));
+    }
+    let meta = fs::metadata(&real).map_err(|err| format!("cannot read {path}: {err}"))?;
+    if !meta.is_file() {
+        return Err(format!("{path} is not a regular file"));
+    }
+    if meta.len() == 0 {
+        return Err(format!("{path} is empty; Telegram rejects empty files"));
+    }
+    if meta.len() > MAX_UPLOAD_BYTES {
+        return Err(format!(
+            "{path} is {}, over the {} Bot API upload limit",
+            megabytes(meta.len()),
+            megabytes(MAX_UPLOAD_BYTES)
+        ));
+    }
+    Ok(real)
+}
+
 /// Longest local filename in bytes (filesystems cap a component at 255).
 const NAME_MAX_BYTES: usize = 200;
 

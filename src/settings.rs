@@ -56,6 +56,9 @@ pub struct OrcaSettings {
     /// Immediate acknowledgement when a message is queued for Orca.
     #[serde(default)]
     pub ack: OrcaAck,
+    /// Extra absolute directories `send-file` may read from (besides the attachments dir).
+    #[serde(default)]
+    pub send_dirs: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]

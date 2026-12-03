@@ -85,20 +85,47 @@ impl FakeTelegram {
             let path = line.split_whitespace().nth(1).unwrap_or("").to_string();
             let is_get = line.starts_with("GET ");
             let mut len = 0usize;
+            let mut ctype = String::new();
+            let mut chunked = false;
             loop {
                 let mut header = String::new();
                 reader.read_line(&mut header).unwrap();
-                let header = header.trim_end().to_ascii_lowercase();
+                let raw = header.trim_end().to_string();
+                let header = raw.to_ascii_lowercase();
                 if header.is_empty() {
                     break;
+                }
+                if header.starts_with("transfer-encoding:") && header.contains("chunked") {
+                    chunked = true;
+                }
+                if header.starts_with("content-type:") {
+                    ctype = raw["content-type:".len()..].trim().to_string();
                 }
                 if let Some(v) = header.strip_prefix("content-length:") {
                     len = v.trim().parse().unwrap();
                 }
             }
             let mut body = vec![0; len];
-            reader.read_exact(&mut body).unwrap();
-            let params: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            if chunked {
+                body.clear();
+                loop {
+                    let mut size = String::new();
+                    reader.read_line(&mut size).unwrap();
+                    let n = usize::from_str_radix(size.trim(), 16).unwrap_or(0);
+                    let mut chunk = vec![0; n + 2];
+                    reader.read_exact(&mut chunk).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    body.extend_from_slice(&chunk[..n]);
+                }
+            } else {
+                reader.read_exact(&mut body).unwrap();
+            }
+            let params: Value = match ctype.split("boundary=").nth(1) {
+                Some(boundary) => parse_multipart(&body, boundary.trim_matches('"')),
+                None => serde_json::from_slice(&body).unwrap_or(Value::Null),
+            };
             if is_get {
                 let id = path.rsplit('/').next().unwrap_or("").to_string();
                 let bytes = {
@@ -190,6 +217,15 @@ impl FakeTelegram {
                     }
                     None => Value::Null,
                 }
+            }
+            "sendPhoto" | "sendDocument" => {
+                g.next_message += 1;
+                let id = g.next_message;
+                let chat_id = params["chat_id"].as_i64().unwrap();
+                json!({
+                    "message_id": id, "date": now(), "chat": chat(chat_id),
+                    "from": {"id": 99, "is_bot": true, "first_name": "Fam", "username": BOT_USERNAME},
+                })
             }
             "answerGuestQuery" => json!({"inline_message_id": "inl1"}),
             _ => json!(true),
@@ -343,6 +379,42 @@ impl FakeTelegram {
     }
 }
 
+/// Multipart body to JSON: text fields as strings (chat_id as a number); a file part as
+/// `{"filename", "content"}` (content lossy UTF-8).
+fn parse_multipart(body: &[u8], boundary: &str) -> Value {
+    let delim = format!("--{boundary}").into_bytes();
+    let mut out = serde_json::Map::new();
+    let mut rest = body;
+    let find = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).position(|w| w == needle);
+    while let Some(i) = find(rest, &delim) {
+        rest = &rest[i + delim.len()..];
+        let Some(end) = find(rest, b"\r\n\r\n") else {
+            break;
+        };
+        let head = String::from_utf8_lossy(&rest[..end]).to_string();
+        let data = &rest[end + 4..];
+        let next = find(data, &delim).unwrap_or(data.len());
+        let content = &data[..next.saturating_sub(2)];
+        let attr = |key: &str| {
+            head.split(&format!("{key}=\""))
+                .nth(1)
+                .and_then(|r| r.split('"').next())
+                .map(str::to_string)
+        };
+        if let Some(name) = attr("name") {
+            let text = String::from_utf8_lossy(content).to_string();
+            let value = match attr("filename") {
+                Some(filename) => json!({"filename": filename, "content": text}),
+                None if name == "chat_id" => json!(text.parse::<i64>().unwrap_or(0)),
+                None => json!(text),
+            };
+            out.insert(name, value);
+        }
+        rest = &data[next..];
+    }
+    Value::Object(out)
+}
+
 fn rand_bump() -> i64 {
     use std::sync::atomic::{AtomicI64, Ordering};
     static N: AtomicI64 = AtomicI64::new(0);
@@ -397,6 +469,11 @@ impl Bridge {
 
     /// Like `start_with`, but `seed` can prepare the state dir before the daemon starts.
     pub fn start_seeded(guest_mode: bool, seed: impl FnOnce(&Path)) -> Self {
+        Self::start_full(guest_mode, &[], seed)
+    }
+
+    /// Like `start_seeded`, with extra `orca.sendDirs`.
+    pub fn start_full(guest_mode: bool, send_dirs: &[&Path], seed: impl FnOnce(&Path)) -> Self {
         let tg = FakeTelegram::start();
         let dir = std::env::temp_dir().join(format!(
             "tb-bridge-{}-{}",
@@ -408,7 +485,7 @@ impl Bridge {
         fs::write(dir.join("token"), "TESTTOKEN").unwrap();
         let settings = json!({
             "instance": "fam", "chatIds": [DM_CHAT], "allowedUserIds": [ALLOWED],
-            "guestMode": guest_mode, "orca": {"bot": "BrownFam", "timeoutSec": 10},
+            "guestMode": guest_mode, "orca": {"bot": "BrownFam", "timeoutSec": 10, "sendDirs": send_dirs},
         });
         fs::write(dir.join("settings.json"), settings.to_string()).unwrap();
         let child = Command::new(env!("CARGO_BIN_EXE_telegram-bots"))

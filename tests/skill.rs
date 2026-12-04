@@ -28,3 +28,17 @@ fn skill_command_prints_the_skill_file() {
     assert!(body.contains("## Send a file"));
     assert!(body.contains("send-file --chat-id <chat_id>"));
 }
+
+#[test]
+fn skill_command_prints_ask_dan() {
+    let out = Command::new(env!("CARGO_BIN_EXE_telegram-bots"))
+        .args(["skill", "ask-dan"])
+        .env_remove("TELEGRAM_BOTS_INSTANCE")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(stdout, include_str!("../skills/ask-dan/SKILL.md"));
+    assert!(stdout.contains("name: ask-dan\n"));
+    assert!(stdout.contains("--instance agent ask"));
+}

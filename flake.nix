@@ -28,10 +28,14 @@
         telegram-msg-skill = pkgs.runCommand "telegram-msg-skill" { } ''
           ${package}/bin/telegram-bots skill > $out
         '';
+        ask-dan-skill = pkgs.runCommand "ask-dan-skill" { } ''
+          ${package}/bin/telegram-bots skill ask-dan > $out
+        '';
       in
       {
         packages.default = package;
         packages.telegram-msg-skill = telegram-msg-skill;
+        packages.ask-dan-skill = ask-dan-skill;
 
         apps.default = {
           type = "app";
@@ -40,6 +44,7 @@
 
         checks.package = package;
         checks.telegram-msg-skill = telegram-msg-skill;
+        checks.ask-dan-skill = ask-dan-skill;
 
         formatter = pkgs.nixfmt;
 

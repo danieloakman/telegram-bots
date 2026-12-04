@@ -333,6 +333,12 @@ home.file."<bot dir>/skills/telegram-msg/SKILL.md".source =
   inputs.telegram-bots.packages.${pkgs.stdenv.hostPlatform.system}.telegram-msg-skill;
 ```
 
+`telegram-bots skill ask-dan` prints the `ask-dan` skill (source:
+`skills/ask-dan/SKILL.md`): any bot or worker DMs the owner a question via
+`ask --choice` on the `agent` instance and blocks until a press or timeout.
+Exposed as `packages.<system>.ask-dan-skill`, installed like the one above.
+Reply-wakes-idle-session is not built yet.
+
 #### Linking a new Orca chat
 
 A new chat is created with subject `Telegram <chat_id> <nonce>` (random

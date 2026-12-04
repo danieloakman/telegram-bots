@@ -231,7 +231,7 @@ fn no_wake_without_flag_and_bad_bot_name_rejected() {
 fn blocking_ask_still_blocks_and_returns_key() {
     let b = Bridge::start_agent();
     thread::scope(|s| {
-        let h = s.spawn(|| b.cli(&["ask", "--choice", "yes=Yes", "Go?"]));
+        let h = s.spawn(|| b.cli(&["ask", "--timeout", "30", "--choice", "yes=Yes", "Go?"]));
         b.tg.wait_calls("sendMessage", 1);
         let mid = b.tg.last_message_id();
         let data = b.tg.bot_message(DM_CHAT, mid)["reply_markup"]["inline_keyboard"][0][0]

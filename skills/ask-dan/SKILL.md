@@ -11,9 +11,11 @@ DM Daniel and wait for a button press:
 telegram-bots --instance agent ask --choice yes=Approve --choice no=Reject --timeout 1800 "<text>"
 ```
 
-- Goes to `chatIds[0]` of the `agent` instance. No `--chat-id` needed.
-- Blocks until he presses a button or `--timeout` (seconds, default 600) passes. Prints the pressed choice id (`yes`/`no`) on stdout.
-- Always pass `--choice` (repeatable, `id=Label`). Use `ask --choice` only: `post --button` presses are dropped on the `agent` instance (no callbackCommand).
+- Goes to `chatIds[0]` of the `agent` instance, unless `--chat-id` or `TELEGRAM_BOTS_CHAT_ID` is set. Leave both unset.
+- Blocks until he presses a button or `--timeout` (seconds, default 600) passes, then prints the pressed choice id (`yes`/`no`) on stdout. On timeout it exits non-zero with `ask timed out`.
+- Always pass `--choice` (repeatable, `id=Label`). Use `ask --choice` rather than `post --button`: on an instance without `orca` set, `post --button` presses are dropped (no `callbackCommand`).
+- Only use an instance WITHOUT `orca` (the `agent` instance). On an `orca` instance `ask --choice` does not block: it posts and prints a bare message id, and the press arrives later as a message.
+- Check the output: it must be one of the ids from your own `--choice` list. A bare number (message id), empty output or a non-zero exit is NO answer.
 - Not for replying to a `[telegram ...]` message; use the `telegram-msg` skill for that.
 
 ## Text
@@ -31,7 +33,7 @@ The ask blocks your turn. Run it in the foreground, or in the background with ou
 telegram-bots --instance agent ask ... "<text>" > /tmp/ask-dan.out 2>&1 &
 ```
 
-Timeout or any non-zero exit (`ask timed out`) means no answer. Do not proceed and do not assume a default. Report to your owner (coordinator or user) that Daniel did not answer.
+Timeout, a non-zero exit or output that is not one of your choice ids means no answer. Do not proceed and do not assume a default. Report to your owner (coordinator or user) that Daniel did not answer.
 
 ## Browser hand-off
 

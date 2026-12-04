@@ -324,6 +324,8 @@ fn handle_client(stream: UnixStream, app: &Arc<App>, state: &Arc<Shared>) -> Res
             };
             if let Some(bad) = wake_bot.as_deref().filter(|b| !valid_bot_name(b)) {
                 Response::err(format!("invalid --wake-bot name {bad:?}"))
+            } else if wake_bot.is_some() && !is_async {
+                Response::err("--wake-bot requires --async")
             } else if is_async {
                 match app.ask_async(state, opts) {
                     Ok(ask_id) => Response::ok_async(ask_id),

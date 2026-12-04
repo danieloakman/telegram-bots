@@ -108,6 +108,8 @@ pub struct Shared {
     asks: Mutex<HashMap<String, AskRecord>>,
     /// Notified whenever an ask settles.
     asks_cv: Condvar,
+    /// Wake handoffs in flight or backing off: ask id → (failed attempts, not before).
+    wakes: Mutex<HashMap<String, (u32, Instant)>>,
     /// Guest query ids already answered (answerGuestQuery is one-shot); oldest first, persisted.
     consumed_guest_queries: Mutex<Vec<String>>,
     /// Chat ids seen as guest chats (bot not a member); cleared by a normal message there.
@@ -141,7 +143,8 @@ fn asks_dir(dir: &Path) -> PathBuf {
     dir.join("asks")
 }
 
-/// Load `asks/*.json`; unreadable or unparsable files are skipped (kept on disk for inspection),
+/// Load `asks/*.json`; unreadable, unparsable or misnamed files are moved aside to
+/// `<id>.corrupt-<unix secs>`,
 /// settled asks past retention are deleted.
 fn load_asks(dir: &Path) -> HashMap<String, AskRecord> {
     let mut out = HashMap::new();
@@ -154,9 +157,17 @@ fn load_asks(dir: &Path) -> HashMap<String, AskRecord> {
         if path.extension().is_none_or(|e| e != "json") {
             continue;
         }
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
         let record = fs::read_to_string(&path)
             .map_err(|e| e.to_string())
-            .and_then(|t| serde_json::from_str::<AskRecord>(&t).map_err(|e| e.to_string()));
+            .and_then(|t| serde_json::from_str::<AskRecord>(&t).map_err(|e| e.to_string()))
+            .and_then(|r| {
+                if valid_ask_id(&r.id) && r.id == stem {
+                    Ok(r)
+                } else {
+                    Err(format!("id {:?} does not match file name", r.id))
+                }
+            });
         match record {
             Ok(r) if ask_retention_over(&r, now) => {
                 let _ = fs::remove_file(&path);
@@ -164,10 +175,19 @@ fn load_asks(dir: &Path) -> HashMap<String, AskRecord> {
             Ok(r) => {
                 out.insert(r.id.clone(), r);
             }
-            Err(err) => log::warn!("skipping ask file {}: {err}", path.display()),
+            Err(err) => {
+                let aside = path.with_extension(format!("corrupt-{}", unix_now()));
+                log::warn!("moving bad ask file {} aside: {err}", path.display());
+                let _ = fs::rename(&path, aside);
+            }
         }
     }
     out
+}
+
+/// Ask ids are short alphanumeric strings (8 hex chars in practice); nothing else may become a path.
+fn valid_ask_id(id: &str) -> bool {
+    (1..=16).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
 fn ask_retention_over(ask: &AskRecord, now: u64) -> bool {
@@ -267,6 +287,7 @@ impl Shared {
             orca_pressed: Mutex::new(load_pressed(dir)),
             asks: Mutex::new(load_asks(dir)),
             asks_cv: Condvar::new(),
+            wakes: Mutex::new(HashMap::new()),
             consumed_guest_queries: Mutex::new(load_guest_queries(dir)),
             guest_chats: Mutex::new(HashSet::new()),
         }))
@@ -415,10 +436,28 @@ impl Shared {
 
     fn save_ask(&self, ask: &AskRecord) {
         let dir = asks_dir(&self.dir);
-        let result = fs::create_dir_all(&dir).and_then(|()| {
+        let result = (|| {
+            use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+            if !valid_ask_id(&ask.id) {
+                return Err(std::io::Error::other("invalid ask id"));
+            }
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&dir)?;
             let json = serde_json::to_vec(ask).map_err(std::io::Error::other)?;
-            write_atomic(&dir.join(format!("{}.json", ask.id)), &json)
-        });
+            let path = dir.join(format!("{}.json", ask.id));
+            let tmp = path.with_extension("tmp");
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            std::io::Write::write_all(&mut file, &json)?;
+            file.sync_all()?;
+            fs::rename(&tmp, &path)
+        })();
         if let Err(err) = result {
             log::error!("could not persist ask {}: {err}", ask.id);
         }
@@ -430,6 +469,31 @@ impl Shared {
             .lock()
             .expect("asks lock")
             .insert(ask.id.clone(), ask);
+    }
+
+    /// Record where the ask's DM landed (the ask is registered before the send so an early
+    /// press finds it).
+    pub fn set_ask_message(&self, ask_id: &str, message_id: Option<i32>, inline: Option<String>) {
+        let mut asks = self.asks.lock().expect("asks lock");
+        if let Some(ask) = asks.get_mut(ask_id) {
+            ask.message_id = message_id;
+            ask.inline_message_id = inline;
+            let saved = ask.clone();
+            self.save_ask(&saved);
+        }
+    }
+
+    /// Forget an ask whose DM could not be sent.
+    pub fn discard_ask(&self, ask_id: &str) {
+        if self
+            .asks
+            .lock()
+            .expect("asks lock")
+            .remove(ask_id)
+            .is_some()
+        {
+            let _ = fs::remove_file(asks_dir(&self.dir).join(format!("{ask_id}.json")));
+        }
     }
 
     /// Settle a pending ask (first caller wins). `Ok(key_or_text)` answers it (a choice key of
@@ -486,8 +550,38 @@ impl Shared {
         expired
     }
 
+    /// Claim the wake for `ask_id`: false if one is in flight or still backing off.
+    pub fn claim_wake(&self, ask_id: &str) -> bool {
+        let mut wakes = self.wakes.lock().expect("wakes lock");
+        let now = Instant::now();
+        match wakes.get(ask_id) {
+            Some((_, not_before)) if *not_before > now => false,
+            entry => {
+                let attempts = entry.map_or(0, |(n, _)| *n);
+                // In flight until `wake_failed` or `clear_wake` says otherwise.
+                wakes.insert(
+                    ask_id.to_string(),
+                    (attempts, now + Duration::from_secs(3600)),
+                );
+                true
+            }
+        }
+    }
+
+    /// A wake attempt failed: retry after an exponential backoff (5s, 10s, ... capped at 5min).
+    pub fn wake_failed(&self, ask_id: &str) {
+        let mut wakes = self.wakes.lock().expect("wakes lock");
+        let attempts = wakes.get(ask_id).map_or(0, |(n, _)| *n) + 1;
+        let delay = (5u64 << attempts.min(6)).min(300);
+        wakes.insert(
+            ask_id.to_string(),
+            (attempts, Instant::now() + Duration::from_secs(delay)),
+        );
+    }
+
     /// Mark the wake handoff for `ask_id` as delivered.
     pub fn clear_wake(&self, ask_id: &str) {
+        self.wakes.lock().expect("wakes lock").remove(ask_id);
         let mut asks = self.asks.lock().expect("asks lock");
         if let Some(ask) = asks.get_mut(ask_id) {
             ask.wake_pending = false;
@@ -540,6 +634,8 @@ impl Shared {
     /// Block until the ask settles or `timeout` passes; returns the ask as last seen
     /// (`None` if unknown).
     pub fn wait_settled(&self, ask_id: &str, timeout: Duration) -> Option<AskRecord> {
+        // Clamp so absurd waits cannot overflow `Instant`.
+        let timeout = timeout.min(Duration::from_secs(10 * 365 * 86400));
         let deadline = Instant::now() + timeout;
         let mut asks = self.asks.lock().expect("asks lock");
         loop {
@@ -881,12 +977,63 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_ask_file_is_skipped() {
+    fn bad_ask_files_are_moved_aside_and_never_deleted_via_their_id() {
         let dir = temp_dir();
+        let victim = dir.join("victim");
+        fs::write(&victim, "keep").unwrap();
         fs::create_dir_all(dir.join("asks")).unwrap();
         fs::write(dir.join("asks/bad.json"), "{nope").unwrap();
+        let mut evil = sample_ask("../victim", 1);
+        evil.status = AskStatus::Expired;
+        evil.settled_at = Some(0);
+        fs::write(
+            dir.join("asks/aaaaaaaa.json"),
+            serde_json::to_vec(&evil).unwrap(),
+        )
+        .unwrap();
         let state = Shared::load(&dir).unwrap();
-        assert!(state.ask("bad").is_none());
+        assert!(state.ask("bad").is_none() && state.ask("../victim").is_none());
+        assert!(victim.exists());
+        assert!(!dir.join("asks/bad.json").exists());
+        assert!(!dir.join("asks/aaaaaaaa.json").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ask_files_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir();
+        let state = Shared::load(&dir).unwrap();
+        state.register_ask(sample_ask("0a1b2c3d", 1));
+        let mode = |p: PathBuf| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(dir.join("asks")), 0o700);
+        assert_eq!(mode(dir.join("asks/0a1b2c3d.json")), 0o600);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn huge_wait_does_not_overflow() {
+        let dir = temp_dir();
+        let state = Shared::load(&dir).unwrap();
+        let mut ask = sample_ask("0a1b2c3d", 1);
+        ask.status = AskStatus::Answered;
+        state.register_ask(ask);
+        assert!(state
+            .wait_settled("0a1b2c3d", Duration::from_secs(u64::MAX))
+            .is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wake_claim_blocks_duplicates_and_backs_off() {
+        let dir = temp_dir();
+        let state = Shared::load(&dir).unwrap();
+        assert!(state.claim_wake("0a1b2c3d"));
+        assert!(!state.claim_wake("0a1b2c3d"), "in flight");
+        state.wake_failed("0a1b2c3d");
+        assert!(!state.claim_wake("0a1b2c3d"), "backing off");
+        state.clear_wake("0a1b2c3d");
+        assert!(state.claim_wake("0a1b2c3d"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

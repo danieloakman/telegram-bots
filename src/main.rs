@@ -323,7 +323,12 @@ fn run() -> Result<(), String> {
 /// Output line and exit code for an ask status.
 fn answer_line(status: &str, result: Option<&str>) -> (String, i32) {
     match status {
-        "answered" => (format!("answered {}", result.unwrap_or_default()), 0),
+        "answered" => (
+            format!("answered {}", result.unwrap_or_default())
+                .trim_end()
+                .to_string(),
+            0,
+        ),
         "expired" | "cancelled" => (status.to_string(), 3),
         _ => ("pending".to_string(), 2),
     }

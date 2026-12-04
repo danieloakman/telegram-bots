@@ -208,12 +208,13 @@ impl App {
         let app = Arc::clone(self);
         let sweep_state = Arc::clone(&state);
         thread::spawn(move || {
-            for ask in sweep_state.unwoken_asks() {
-                app.wake(&sweep_state, &ask);
-            }
             loop {
                 for ask in sweep_state.expire_due(unix_now()) {
                     app.after_settle(&sweep_state, &ask);
+                }
+                // Retries failed wakes and finishes ones a restart interrupted.
+                for ask in sweep_state.unwoken_asks() {
+                    app.wake_in_background(&sweep_state, &ask);
                 }
                 thread::sleep(ASK_SWEEP);
             }
@@ -1098,7 +1099,7 @@ impl App {
         let Some(ask) = state.pending_ask(&ask_id) else {
             let _ = self
                 .telegram
-                .answer_callback(&callback.id, Some("That ask expired."));
+                .answer_callback(&callback.id, Some(stale_ask_note(state.ask(&ask_id))));
             return Ok(());
         };
         if !ask.choice_ids.iter().any(|id| id == &choice_id) {
@@ -1132,7 +1133,7 @@ impl App {
             None => {
                 let _ = self
                     .telegram
-                    .answer_callback(&callback.id, Some("That ask expired."));
+                    .answer_callback(&callback.id, Some(stale_ask_note(state.ask(&ask_id))));
             }
         }
         Ok(())
@@ -1577,7 +1578,7 @@ impl App {
     }
 
     fn wake_in_background(self: &Arc<Self>, state: &Arc<Shared>, done: &AskRecord) {
-        if done.wake_bot.is_none() {
+        if done.wake_bot.is_none() || !state.claim_wake(&done.id) {
             return;
         }
         let app = Arc::clone(self);
@@ -1601,7 +1602,10 @@ impl App {
         let subject = format!("Telegram ask {} {status}", done.id);
         match orca::wake_bot(&self.settings.instance, bot, &subject, &body) {
             Ok(()) => state.clear_wake(&done.id),
-            Err(err) => log::error!("wake {bot} for ask {} failed: {err}", done.id),
+            Err(err) => {
+                state.wake_failed(&done.id);
+                log::error!("wake {bot} for ask {} failed: {err}", done.id);
+            }
         }
     }
 
@@ -1635,20 +1639,18 @@ impl App {
             None
         };
 
-        let (message_id, inline_message_id) =
-            self.send_ask(chat_id, opts.guest_query_id, &body, markup, state)?;
-
+        // Register before sending: a press can arrive before `send` returns.
         let (choice_ids, choice_labels) = AskRecord::from_choices(opts.choices);
         let created = unix_now();
         state.register_ask(AskRecord {
             id: ask_id.clone(),
             role: opts.role.unwrap_or("agent").to_string(),
             chat_id,
-            message_id,
-            inline_message_id,
+            message_id: None,
+            inline_message_id: None,
             choice_ids,
             choice_labels,
-            body,
+            body: body.clone(),
             is_async: opts.is_async,
             wake_bot: opts.wake_bot.map(str::to_string),
             wake_pending: false,
@@ -1658,7 +1660,16 @@ impl App {
             result: None,
             settled_at: None,
         });
-        Ok(ask_id)
+        match self.send_ask(chat_id, opts.guest_query_id, &body, markup, state) {
+            Ok((message_id, inline_message_id)) => {
+                state.set_ask_message(&ask_id, message_id, inline_message_id);
+                Ok(ask_id)
+            }
+            Err(err) => {
+                state.discard_ask(&ask_id);
+                Err(err)
+            }
+        }
     }
 
     /// `ask --async`: send, store, return the ask id.
@@ -1803,6 +1814,14 @@ fn settle_choice_text(choice_id: &str, label: Option<&str>) -> String {
             Some(label) if !label.is_empty() => format!("Chose: {label}"),
             _ => format!("Chose: {choice_id}"),
         },
+    }
+}
+
+/// What to tell someone who pressed a button of an ask that is no longer pending.
+fn stale_ask_note(ask: Option<AskRecord>) -> &'static str {
+    match ask.map(|a| a.status) {
+        Some(AskStatus::Answered | AskStatus::Cancelled) => "That ask was already answered.",
+        _ => "That ask expired.",
     }
 }
 

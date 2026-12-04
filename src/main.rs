@@ -57,8 +57,17 @@ enum Command {
     Ask {
         #[arg(long, default_value = "agent")]
         role: String,
+        /// Seconds until the ask expires (default 600; use a large value with --async).
         #[arg(long, default_value_t = 600)]
         timeout: u64,
+        /// Send the question, print the ask id and return. Fetch the result with `answer <id>`.
+        /// Not available on Orca instances.
+        #[arg(long = "async")]
+        is_async: bool,
+        /// With --async: also hand the result to this Orca bot (plain handoff) when answered
+        /// or expired. Needs the `orca` CLI for the daemon (TELEGRAM_BOTS_ORCA_CLI or PATH).
+        #[arg(long, value_name = "BOT", requires = "is_async")]
+        wake_bot: Option<String>,
         /// Destination chat (default: TELEGRAM_BOTS_CHAT_ID, else settings chatIds[0]).
         #[arg(long, env = "TELEGRAM_BOTS_CHAT_ID")]
         chat_id: Option<i64>,
@@ -69,6 +78,15 @@ enum Command {
         #[arg(long, env = "TELEGRAM_BOTS_GUEST_QUERY_ID")]
         guest_query_id: Option<String>,
         text: Option<String>,
+    },
+    /// Result of a stored ask: prints `pending`, `answered <key|text>`, `expired` or `cancelled`.
+    /// Exit code 0 answered, 2 pending, 3 expired or cancelled, 1 error.
+    Answer {
+        /// Ask id printed by `ask --async`.
+        id: String,
+        /// Block up to this many seconds for the ask to settle (default: check once).
+        #[arg(long, default_value_t = 0)]
+        wait: u64,
     },
     /// Send or edit a message with callback buttons; prints the message id.
     /// Button presses run the instance `callbackCommand`.
@@ -188,6 +206,8 @@ fn run() -> Result<(), String> {
             chat_id,
             choices,
             guest_query_id,
+            is_async,
+            wake_bot,
             text,
         } => {
             let text = message_text(text)?;
@@ -204,10 +224,16 @@ fn run() -> Result<(), String> {
                     },
                     chat_id,
                     guest_query_id,
+                    is_async,
+                    wake_bot,
                 },
             )?;
             if !response.ok {
                 return Err(response.error.unwrap_or_else(|| "ask failed".into()));
+            }
+            if is_async {
+                println!("{}", response.ask_id.unwrap_or_default());
+                return Ok(());
             }
             match (response.answer, response.message_id) {
                 (Some(answer), _) => println!("{answer}"),
@@ -216,6 +242,18 @@ fn run() -> Result<(), String> {
                 (None, None) => println!(),
             }
             Ok(())
+        }
+        Command::Answer { id, wait } => {
+            let response = raw_call(instance.as_deref(), Request::Answer { id, wait_sec: wait })?;
+            if !response.ok {
+                return Err(response.error.unwrap_or_else(|| "answer failed".into()));
+            }
+            let (line, code) = answer_line(
+                response.status.as_deref().unwrap_or("pending"),
+                response.answer.as_deref(),
+            );
+            println!("{line}");
+            std::process::exit(code);
         }
         Command::Post {
             chat_id,
@@ -279,6 +317,15 @@ fn run() -> Result<(), String> {
             print!("{SKILL_MD}");
             Ok(())
         }
+    }
+}
+
+/// Output line and exit code for an ask status.
+fn answer_line(status: &str, result: Option<&str>) -> (String, i32) {
+    match status {
+        "answered" => (format!("answered {}", result.unwrap_or_default()), 0),
+        "expired" | "cancelled" => (status.to_string(), 3),
+        _ => ("pending".to_string(), 2),
     }
 }
 
@@ -408,6 +455,20 @@ mod tests {
         assert_eq!(b.data, "w:abc");
         assert!(parse_button("nodata").is_err());
         assert!(parse_button(&format!("x={}", "d".repeat(65))).is_err());
+    }
+
+    #[test]
+    fn answer_line_statuses_and_exit_codes() {
+        assert_eq!(answer_line("pending", None), ("pending".into(), 2));
+        assert_eq!(
+            answer_line("answered", Some("yes")),
+            ("answered yes".into(), 0)
+        );
+        assert_eq!(answer_line("expired", None), ("expired".into(), 3));
+        assert_eq!(
+            answer_line("cancelled", Some("cancel")),
+            ("cancelled".into(), 3)
+        );
     }
 
     #[test]

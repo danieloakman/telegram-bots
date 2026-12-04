@@ -25,6 +25,14 @@ telegram-bots --instance agent ask \
   --choice confirm=Confirm --choice cancel=Cancel \
   "Ship the release?"
 
+# Async ask: send, print the ask id, return (any non-Orca instance)
+id=$(telegram-bots --instance agent ask --async --timeout 86400 \
+  --choice yes=Yes --choice no=No "Deploy now?")
+telegram-bots --instance agent answer "$id"            # check once
+telegram-bots --instance agent answer "$id" --wait 60  # block up to 60s
+# Optional: also hand the result to an Orca bot as a plain message
+telegram-bots --instance agent ask --async --wake-bot Pax "Which branch?"
+
 # Send/edit a message with callback buttons (prints message id)
 telegram-bots --instance agent post --button "Undo=u:abc123" "Logged."
 telegram-bots --instance agent post --edit-message-id 42 "Done." # clears buttons
@@ -48,7 +56,38 @@ reply to the ask message or send `/a <answer>` as before.
 
 On an instance with `orca` set, `ask --choice` does not block: it posts the
 buttons, prints the message id and returns. See "Button presses" under Orca route.
-`ask` without `--choice` still blocks.
+`ask` without `--choice` still blocks. `--async` is rejected there.
+
+### Async asks
+
+`ask --async` (instances without an `orca` block) sends the question, stores it
+and prints the ask id; blocking stays the default. `answer <id> [--wait <secs>]`
+prints one line and sets the exit code:
+
+- `answered <key|text>`: exit 0
+- `pending`: exit 2 (with `--wait`, still unanswered when the wait ran out)
+- `expired` or `cancelled`: exit 3 (`cancelled` = the `cancel` choice key was pressed)
+- unknown id or other error: exit 1
+
+Answering:
+
+- With `--choice`, only a button press counts.
+- Without `--choice`, only a Telegram **Reply** to the ask message counts (the DM
+  says so). Bare messages and `/a` are ignored for async asks.
+- Who may answer is the instance `allowedUserIds` gate. Any local process that can
+  reach the socket can create and read asks (like `notify`); there is no per-caller auth.
+- First answer wins. On answer or expiry the DM is edited and loses its buttons;
+  late presses change nothing.
+
+`--wake-bot <name>` additionally sends the result to that Orca bot as a plain handoff
+(`[telegram <instance> ask=<id> status=<status>]` then the key/text), not pinned to a
+chat, when the ask is answered, cancelled or expires. The daemon runs
+`orca orchestration send --to bot:<name>` using `TELEGRAM_BOTS_ORCA_CLI` (absolute path)
+or `orca` on its PATH. Default is poll only.
+
+Asks live in `<state dir>/asks/<id>.json`, survive daemon restarts, and are deleted 24h
+after they settle. `--timeout` (default 600 s) sets the expiry. Never put secrets in ask
+text: it goes to Telegram and into that file.
 
 ## Daemon environment
 

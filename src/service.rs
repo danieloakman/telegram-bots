@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use frankenstein::types::{CallbackQuery, ChatType, Message};
 use frankenstein::updates::{Update, UpdateContent};
@@ -16,10 +16,10 @@ use uuid::Uuid;
 use crate::commands;
 use crate::files::{self, Attachment};
 use crate::ipc::{AskChoice, Button};
-use crate::orca::{Notice, Orca};
+use crate::orca::{self, Notice, Orca};
 use crate::proc::{self, ProcOutput};
 use crate::settings::{OrcaAck, RunnableCommand, Settings};
-use crate::state::{PendingAsk, Shared};
+use crate::state::{unix_now, AskRecord, AskStatus, Shared};
 use crate::telegram::{self, EditTarget, FetchError, Telegram};
 
 pub struct App {
@@ -37,6 +37,9 @@ pub struct App {
     /// Refresh interval and cap (defaults `TYPING_REFRESH`/`TYPING_CAP`; env override for tests).
     typing_timing: (Duration, Duration),
 }
+
+/// How often pending asks are checked for expiry.
+const ASK_SWEEP: Duration = Duration::from_millis(250);
 
 /// Source of typing-run tokens; never reused, so a stale refresher can never match a new run.
 static TYPING_TOKEN: AtomicU64 = AtomicU64::new(1);
@@ -118,6 +121,10 @@ pub struct AskOpts<'a> {
     pub chat_id: Option<i64>,
     pub choices: &'a [AskChoice],
     pub guest_query_id: Option<&'a str>,
+    /// Return right after sending; the answer is fetched later with `answer`.
+    pub is_async: bool,
+    /// Orca bot to hand the result to once the ask settles.
+    pub wake_bot: Option<&'a str>,
 }
 
 struct CommandCtx<'a> {
@@ -198,6 +205,19 @@ impl App {
             self.settings.instance,
             self.settings.guest_mode
         );
+        let app = Arc::clone(self);
+        let sweep_state = Arc::clone(&state);
+        thread::spawn(move || {
+            for ask in sweep_state.unwoken_asks() {
+                app.wake(&sweep_state, &ask);
+            }
+            loop {
+                for ask in sweep_state.expire_due(unix_now()) {
+                    app.after_settle(&sweep_state, &ask);
+                }
+                thread::sleep(ASK_SWEEP);
+            }
+        });
         if self.orca.is_some() {
             let _ = self.bot_identity();
             let root = state.dir().join(ATTACHMENTS_DIR);
@@ -354,16 +374,12 @@ impl App {
                 if let Some(ask) = state.pending_ask(&ask_id) {
                     if ask.choice_ids.is_empty() {
                         let answer = strip_answer_prefix(text).to_string();
-                        let target = ask_edit_target(&ask);
-                        if state.complete_ask(&ask_id, Ok(answer.clone())) {
-                            if let Some(target) = target {
-                                let _ = self.telegram.edit(
-                                    &target,
-                                    &format!("✅ recorded answer for `{ask_id}`"),
-                                    Some(telegram::empty_keyboard()),
-                                );
-                            }
-                        }
+                        self.settle_ask(
+                            state,
+                            &ask_id,
+                            Ok(answer),
+                            &format!("✅ recorded answer for `{ask_id}`"),
+                        );
                         return Ok(());
                     }
                 }
@@ -393,19 +409,12 @@ impl App {
                 let _ = self.telegram.send(chat_id, "No open ask to answer.", None);
                 return Ok(());
             };
-            let target = state
-                .pending_ask(&ask_id)
-                .as_ref()
-                .and_then(ask_edit_target);
-            if state.complete_ask(&ask_id, Ok(answer.to_string())) {
-                if let Some(target) = target {
-                    let _ = self.telegram.edit(
-                        &target,
-                        &format!("✅ recorded answer for `{ask_id}`"),
-                        Some(telegram::empty_keyboard()),
-                    );
-                }
-            }
+            self.settle_ask(
+                state,
+                &ask_id,
+                Ok(answer.to_string()),
+                &format!("✅ recorded answer for `{ask_id}`"),
+            );
             return Ok(());
         }
 
@@ -1107,20 +1116,24 @@ impl App {
         }
         let settle = settle_choice_text(&choice_id, ask.choice_label(&choice_id));
         let target = ask_edit_target(&ask).or_else(|| callback_edit_target(&callback));
-        if state.complete_ask(&ask_id, Ok(choice_id.clone())) {
-            let _ = self.telegram.answer_callback(&callback.id, Some(&settle));
-            if let Some(target) = target {
-                if let Err(err) =
-                    self.telegram
-                        .edit(&target, &settle, Some(telegram::empty_keyboard()))
-                {
-                    log::warn!("failed to settle ask message: {err}");
+        match state.complete_ask(&ask_id, Ok(choice_id.clone())) {
+            Some(done) => {
+                let _ = self.telegram.answer_callback(&callback.id, Some(&settle));
+                if let Some(target) = target {
+                    if let Err(err) =
+                        self.telegram
+                            .edit(&target, &settle, Some(telegram::empty_keyboard()))
+                    {
+                        log::warn!("failed to settle ask message: {err}");
+                    }
                 }
+                self.wake_in_background(state, &done);
             }
-        } else {
-            let _ = self
-                .telegram
-                .answer_callback(&callback.id, Some("That ask expired."));
+            None => {
+                let _ = self
+                    .telegram
+                    .answer_callback(&callback.id, Some("That ask expired."));
+            }
         }
         Ok(())
     }
@@ -1372,7 +1385,7 @@ impl App {
         role: Option<&str>,
         text: &str,
     ) -> Result<Option<i32>, String> {
-        let body = format_message(role, text, None, false);
+        let body = format_message(role, text, None, false, false);
         if let Some(qid) = guest_query_id {
             return self.answer_guest_once(state, qid, &body).map(|()| None);
         }
@@ -1531,13 +1544,84 @@ impl App {
             .send(chat_id, text, Some(telegram::orca_keyboard(choices)))
     }
 
-    pub fn ask(&self, state: &Shared, opts: AskOpts<'_>) -> Result<(String, String), String> {
+    /// Settle a pending ask, replace its message (dropping the buttons) with `note`, and
+    /// wake the ask's bot. No effect if it already settled.
+    fn settle_ask(
+        self: &Arc<Self>,
+        state: &Arc<Shared>,
+        ask_id: &str,
+        result: Result<String, String>,
+        note: &str,
+    ) -> bool {
+        let Some(done) = state.complete_ask(ask_id, result) else {
+            return false;
+        };
+        if let Some(target) = ask_edit_target(&done) {
+            let _ = self
+                .telegram
+                .edit(&target, note, Some(telegram::empty_keyboard()));
+        }
+        self.wake_in_background(state, &done);
+        true
+    }
+
+    /// Edit an expired ask's message and wake its bot.
+    fn after_settle(self: &Arc<Self>, state: &Arc<Shared>, done: &AskRecord) {
+        if let Some(target) = ask_edit_target(done) {
+            let note = format!("{}\n\n⌛ Expired, no answer.", done.body);
+            let _ = self
+                .telegram
+                .edit(&target, &note, Some(telegram::empty_keyboard()));
+        }
+        self.wake_in_background(state, done);
+    }
+
+    fn wake_in_background(self: &Arc<Self>, state: &Arc<Shared>, done: &AskRecord) {
+        if done.wake_bot.is_none() {
+            return;
+        }
+        let app = Arc::clone(self);
+        let state = Arc::clone(state);
+        let done = done.clone();
+        thread::spawn(move || app.wake(&state, &done));
+    }
+
+    /// Hand the result of a settled ask to its wake bot as a plain handoff.
+    fn wake(&self, state: &Shared, done: &AskRecord) {
+        let Some(bot) = done.wake_bot.as_deref() else {
+            return;
+        };
+        let status = done.status.as_str();
+        let body = orca::ask_result_body(
+            &self.settings.instance,
+            &done.id,
+            status,
+            done.result.as_deref(),
+        );
+        let subject = format!("Telegram ask {} {status}", done.id);
+        match orca::wake_bot(&self.settings.instance, bot, &subject, &body) {
+            Ok(()) => state.clear_wake(&done.id),
+            Err(err) => log::error!("wake {bot} for ask {} failed: {err}", done.id),
+        }
+    }
+
+    /// Send the question and store it. Returns the ask id.
+    fn create_ask(&self, state: &Shared, opts: &AskOpts<'_>) -> Result<String, String> {
         let has_choices = !opts.choices.is_empty();
         if has_choices && opts.guest_query_id.is_some() {
             return Err(GUEST_BUTTONS_ERR.into());
         }
+        if opts.is_async && (opts.guest_query_id.is_some() || self.orca.is_some()) {
+            return Err("--async is not supported on guest queries or Orca instances".into());
+        }
         let ask_id = short_id();
-        let body = format_message(opts.role, opts.text, Some(&ask_id), has_choices);
+        let body = format_message(
+            opts.role,
+            opts.text,
+            Some(&ask_id),
+            has_choices,
+            opts.is_async,
+        );
         let chat_id = match opts.chat_id {
             Some(id) => id,
             None => self.primary_chat()?,
@@ -1554,8 +1638,9 @@ impl App {
         let (message_id, inline_message_id) =
             self.send_ask(chat_id, opts.guest_query_id, &body, markup, state)?;
 
-        let (choice_ids, choice_labels) = PendingAsk::from_choices(opts.choices);
-        let ask = PendingAsk {
+        let (choice_ids, choice_labels) = AskRecord::from_choices(opts.choices);
+        let created = unix_now();
+        state.register_ask(AskRecord {
             id: ask_id.clone(),
             role: opts.role.unwrap_or("agent").to_string(),
             chat_id,
@@ -1563,16 +1648,65 @@ impl App {
             inline_message_id,
             choice_ids,
             choice_labels,
-            created: now_unix_secs(),
-        };
-        let waiter = state.register_ask(ask);
-        match Shared::wait_for_answer(&waiter, opts.timeout) {
-            Ok(answer) => Ok((ask_id, answer)),
-            Err(err) => {
-                state.complete_ask(&ask_id, Err(err.clone()));
-                Err(err)
+            body,
+            is_async: opts.is_async,
+            wake_bot: opts.wake_bot.map(str::to_string),
+            wake_pending: false,
+            created,
+            expires_at: created.saturating_add(opts.timeout.as_secs()),
+            status: AskStatus::Pending,
+            result: None,
+            settled_at: None,
+        });
+        Ok(ask_id)
+    }
+
+    /// `ask --async`: send, store, return the ask id.
+    pub fn ask_async(&self, state: &Shared, opts: AskOpts<'_>) -> Result<String, String> {
+        self.create_ask(state, &opts)
+    }
+
+    /// Blocking ask: waits on the stored ask until it settles or `timeout` passes.
+    pub fn ask(
+        self: &Arc<Self>,
+        state: &Arc<Shared>,
+        opts: AskOpts<'_>,
+    ) -> Result<(String, String), String> {
+        let ask_id = self.create_ask(state, &opts)?;
+        let ask = state
+            .wait_settled(&ask_id, opts.timeout)
+            .ok_or_else(|| "ask vanished".to_string())?;
+        match (ask.status, ask.result) {
+            (AskStatus::Answered | AskStatus::Cancelled, Some(answer)) => Ok((ask_id, answer)),
+            (AskStatus::Pending, _) => {
+                // Our deadline hit before the sweeper's: expire it here.
+                let note = format!("{}\n\n⌛ Expired, no answer.", ask.body);
+                if self.settle_ask(state, &ask_id, Err("ask timed out".into()), &note) {
+                    return Err("ask timed out".into());
+                }
+                // Lost the race to an answer.
+                match state.ask(&ask_id).and_then(|a| a.result) {
+                    Some(answer) => Ok((ask_id, answer)),
+                    None => Err("ask timed out".into()),
+                }
             }
+            _ => Err("ask timed out".into()),
         }
+    }
+
+    /// `answer`: the ask's state, waiting up to `wait` for it to settle.
+    pub fn answer(
+        self: &Arc<Self>,
+        state: &Arc<Shared>,
+        ask_id: &str,
+        wait: Duration,
+    ) -> Result<AskRecord, String> {
+        for done in state.expire_due(unix_now()) {
+            self.after_settle(state, &done);
+        }
+        state
+            .wait_settled(ask_id, wait)
+            .ok_or_else(|| format!("unknown ask {ask_id}"))
     }
 
     fn send_ask(
@@ -1672,7 +1806,7 @@ fn settle_choice_text(choice_id: &str, label: Option<&str>) -> String {
     }
 }
 
-fn ask_edit_target(ask: &PendingAsk) -> Option<EditTarget> {
+fn ask_edit_target(ask: &AskRecord) -> Option<EditTarget> {
     if let Some(inline_id) = &ask.inline_message_id {
         return Some(EditTarget::Inline(inline_id.clone()));
     }
@@ -1701,10 +1835,12 @@ fn format_message(
     text: &str,
     ask_id: Option<&str>,
     has_choices: bool,
+    is_async: bool,
 ) -> String {
     match ask_id {
         // Choice asks: prompt only — buttons carry the action; no [role]/id chrome.
         Some(_) if has_choices => text.to_string(),
+        Some(_) if is_async => format!("{text}\n\nReply to this message to answer."),
         Some(_) => {
             format!("{text}\n\nReply to this message, or `/a <answer>`.")
         }
@@ -1725,14 +1861,6 @@ fn strip_answer_prefix(text: &str) -> &str {
 fn short_id() -> String {
     let uuid = Uuid::new_v4().to_string();
     uuid[..8].to_string()
-}
-
-fn now_unix_secs() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    format!("{secs}")
 }
 
 /// Text with every `@username` mention of the bot removed (case-insensitive, whole handle).
@@ -1789,26 +1917,32 @@ mod tests {
     #[test]
     fn format_message_notice() {
         assert_eq!(
-            format_message(Some("vuln-monitor"), "build finished", None, false),
+            format_message(Some("vuln-monitor"), "build finished", None, false, false),
             "[vuln-monitor]\nbuild finished"
         );
     }
 
     #[test]
     fn format_message_ask_is_prompt_plus_reply_hint() {
-        let body = format_message(Some("agent"), "Ship it?", Some("abcd1234"), false);
+        let body = format_message(Some("agent"), "Ship it?", Some("abcd1234"), false, false);
         assert_eq!(body, "Ship it?\n\nReply to this message, or `/a <answer>`.");
     }
 
     #[test]
     fn format_message_choice_ask_is_prompt_only() {
-        let body = format_message(Some("agent"), "Add task?\nhi", Some("abcd1234"), true);
+        let body = format_message(
+            Some("agent"),
+            "Add task?\nhi",
+            Some("abcd1234"),
+            true,
+            false,
+        );
         assert_eq!(body, "Add task?\nhi");
     }
 
     #[test]
     fn format_message_without_role_has_no_prefix() {
-        assert_eq!(format_message(None, "hi", None, false), "hi");
+        assert_eq!(format_message(None, "hi", None, false, false), "hi");
     }
 
     fn message_json(extra: &str) -> Message {
@@ -2010,6 +2144,8 @@ mod tests {
                     chat_id: Some(1),
                     choices: &choices,
                     guest_query_id: Some("gq-1"),
+                    is_async: false,
+                    wake_bot: None,
                 },
             )
             .unwrap_err();

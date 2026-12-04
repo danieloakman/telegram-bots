@@ -8,7 +8,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::service::{App, AskOpts};
-use crate::state::Shared;
+use crate::state::{AskRecord, Shared};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -39,6 +39,18 @@ pub enum Request {
         /// When set and not yet consumed, first ask uses answerGuestQuery.
         #[serde(default)]
         guest_query_id: Option<String>,
+        /// Store the ask and return its id at once (see `answer`).
+        #[serde(default, rename = "async")]
+        is_async: bool,
+        /// Orca bot to hand the result to when the ask settles.
+        #[serde(default)]
+        wake_bot: Option<String>,
+    },
+    /// State of a stored ask; with `wait_sec`, blocks until it settles or the wait ends.
+    Answer {
+        id: String,
+        #[serde(default)]
+        wait_sec: u64,
     },
     /// Send (or edit) a plain message with optional callback buttons. Does not
     /// block; button presses are routed to the instance `callbackCommand`.
@@ -87,6 +99,15 @@ pub struct AskChoice {
     pub label: String,
 }
 
+/// Orca bot names: letters, digits, `.`, `_`, `-`.
+fn valid_bot_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
 fn default_timeout() -> u64 {
     600
 }
@@ -103,6 +124,9 @@ pub struct Response {
     pub ask_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub answer: Option<String>,
+    /// `answer` reply: pending | answered | expired | cancelled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
 }
 
 impl Response {
@@ -113,6 +137,29 @@ impl Response {
             message_id,
             ask_id: None,
             answer: None,
+            status: None,
+        }
+    }
+
+    fn ok_async(ask_id: String) -> Self {
+        Self {
+            ok: true,
+            error: None,
+            message_id: None,
+            ask_id: Some(ask_id),
+            answer: None,
+            status: None,
+        }
+    }
+
+    fn ok_status(ask: &AskRecord) -> Self {
+        Self {
+            ok: true,
+            error: None,
+            message_id: None,
+            ask_id: Some(ask.id.clone()),
+            answer: ask.result.clone(),
+            status: Some(ask.status.as_str().to_string()),
         }
     }
 
@@ -123,6 +170,7 @@ impl Response {
             message_id: None,
             ask_id: Some(ask_id),
             answer: Some(answer),
+            status: None,
         }
     }
 
@@ -133,6 +181,7 @@ impl Response {
             message_id: None,
             ask_id: None,
             answer: None,
+            status: None,
         }
     }
 }
@@ -173,7 +222,7 @@ pub fn listen(socket: &Path, app: Arc<App>, state: Arc<Shared>) -> Result<(), St
     }
 }
 
-fn handle_client(stream: UnixStream, app: &App, state: &Shared) -> Result<(), String> {
+fn handle_client(stream: UnixStream, app: &Arc<App>, state: &Arc<Shared>) -> Result<(), String> {
     let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
     let mut line = String::new();
     reader
@@ -191,6 +240,7 @@ fn handle_client(stream: UnixStream, app: &App, state: &Shared) -> Result<(), St
             message_id: None,
             ask_id: None,
             answer: None,
+            status: None,
         },
         Request::Typing { chat_id } => match app.typing(chat_id) {
             Ok(()) => Response {
@@ -199,6 +249,7 @@ fn handle_client(stream: UnixStream, app: &App, state: &Shared) -> Result<(), St
                 message_id: None,
                 ask_id: None,
                 answer: None,
+                status: None,
             },
             Err(err) => Response::err(err),
         },
@@ -243,6 +294,12 @@ fn handle_client(stream: UnixStream, app: &App, state: &Shared) -> Result<(), St
             Ok(message_id) => Response::ok_notify(Some(message_id)),
             Err(err) => Response::err(err),
         },
+        Request::Answer { id, wait_sec } => {
+            match app.answer(state, &id, Duration::from_secs(wait_sec)) {
+                Ok(ask) => Response::ok_status(&ask),
+                Err(err) => Response::err(err),
+            }
+        }
         Request::Ask {
             text,
             role,
@@ -250,27 +307,36 @@ fn handle_client(stream: UnixStream, app: &App, state: &Shared) -> Result<(), St
             choices,
             chat_id,
             guest_query_id,
+            is_async,
+            wake_bot,
         } => {
             let choices = choices.unwrap_or_default();
             // Guest asks keep the blocking path: their reply goes through answerGuestQuery.
-            if app.orca_enabled() && !choices.is_empty() && guest_query_id.is_none() {
+            let opts = AskOpts {
+                role: role.as_deref(),
+                text: &text,
+                timeout: Duration::from_secs(timeout_sec),
+                chat_id,
+                choices: &choices,
+                guest_query_id: guest_query_id.as_deref(),
+                is_async,
+                wake_bot: wake_bot.as_deref(),
+            };
+            if let Some(bad) = wake_bot.as_deref().filter(|b| !valid_bot_name(b)) {
+                Response::err(format!("invalid --wake-bot name {bad:?}"))
+            } else if is_async {
+                match app.ask_async(state, opts) {
+                    Ok(ask_id) => Response::ok_async(ask_id),
+                    Err(err) => Response::err(err),
+                }
+            } else if app.orca_enabled() && !choices.is_empty() && guest_query_id.is_none() {
                 // Non-blocking: the press reaches the Orca bot as a new message.
                 match app.post_choices(state, chat_id, &text, &choices) {
                     Ok(message_id) => Response::ok_notify(Some(message_id)),
                     Err(err) => Response::err(err),
                 }
             } else {
-                match app.ask(
-                    state,
-                    AskOpts {
-                        role: role.as_deref(),
-                        text: &text,
-                        timeout: Duration::from_secs(timeout_sec),
-                        chat_id,
-                        choices: &choices,
-                        guest_query_id: guest_query_id.as_deref(),
-                    },
-                ) {
+                match app.ask(state, opts) {
                     Ok((ask_id, answer)) => Response::ok_ask(ask_id, answer),
                     Err(err) => Response::err(err),
                 }
@@ -394,7 +460,10 @@ mod tests {
                 choices,
                 chat_id,
                 guest_query_id,
+                is_async,
+                wake_bot,
             } => {
+                assert!(!is_async && wake_bot.is_none());
                 assert_eq!(text, "Ship it?");
                 assert_eq!(role.as_deref(), Some("agent"));
                 assert_eq!(timeout_sec, 600);
@@ -424,6 +493,8 @@ mod tests {
             ]),
             chat_id: Some(42),
             guest_query_id: Some("gq-1".into()),
+            is_async: false,
+            wake_bot: None,
         };
         let json = serde_json::to_string(&request).unwrap();
         assert!(json.contains(r#""cmd":"ask""#));
@@ -450,6 +521,45 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn request_ask_async_and_answer_round_trip() {
+        let parsed: Request = serde_json::from_str(
+            r#"{"cmd":"ask","text":"q","async":true,"wake_bot":"Pax","timeout_sec":86400}"#,
+        )
+        .unwrap();
+        match parsed {
+            Request::Ask {
+                is_async,
+                wake_bot,
+                timeout_sec,
+                ..
+            } => {
+                assert!(is_async);
+                assert_eq!(wake_bot.as_deref(), Some("Pax"));
+                assert_eq!(timeout_sec, 86400);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let json = serde_json::to_string(&Request::Answer {
+            id: "abc".into(),
+            wait_sec: 5,
+        })
+        .unwrap();
+        assert!(json.contains(r#""cmd":"answer""#));
+        assert!(matches!(
+            serde_json::from_str::<Request>(r#"{"cmd":"answer","id":"x"}"#).unwrap(),
+            Request::Answer { wait_sec: 0, .. }
+        ));
+    }
+
+    #[test]
+    fn bot_names_are_validated() {
+        assert!(valid_bot_name("Pax-2.x_y"));
+        assert!(!valid_bot_name(""));
+        assert!(!valid_bot_name("a b"));
+        assert!(!valid_bot_name("a;rm"));
     }
 
     #[test]

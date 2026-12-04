@@ -447,6 +447,7 @@ pub fn poll<T>(mut f: impl FnMut() -> Option<T>) -> Option<T> {
 
 const FAKE_ORCA: &str = r#"#!/bin/sh
 D="$FAKE_ORCA_DIR"
+echo "$*" >> "$D/orca-args"
 cat > "$D/stdin"
 { cat "$D/stdin"; echo "-----"; } >> "$D/handoffs"
 echo '{"ok":true,"result":{"chatId":"c1"}}'
@@ -464,11 +465,29 @@ fn shared_orca() -> &'static Path {
     })
 }
 
+fn spawn_daemon(tg: &FakeTelegram, dir: &Path, instance: &str, env: &[(&str, &str)]) -> Child {
+    Command::new(env!("CARGO_BIN_EXE_telegram-bots"))
+        .args(["--instance", instance, "daemon"])
+        .env("TELEGRAM_BOTS_API_URL", &tg.url)
+        .env("TELEGRAM_BOTS_TOKEN_FILE", dir.join("token"))
+        .env("TELEGRAM_BOTS_SETTINGS", dir.join("settings.json"))
+        .env("STATE_DIRECTORY", dir.join("state"))
+        .env("TELEGRAM_BOTS_SOCKET", dir.join("sock"))
+        .env("TELEGRAM_BOTS_ORCA_CLI", shared_orca())
+        .env("FAKE_ORCA_DIR", dir)
+        .envs(env.iter().copied())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
 /// A real daemon process wired to a `FakeTelegram` and a fake Orca CLI.
 pub struct Bridge {
     pub tg: FakeTelegram,
     dir: PathBuf,
     child: Child,
+    instance: &'static str,
 }
 
 impl Bridge {
@@ -512,24 +531,74 @@ impl Bridge {
             "guestMode": guest_mode, "orca": {"bot": "BrownFam", "timeoutSec": 10, "sendDirs": send_dirs, "ack": ack},
         });
         fs::write(dir.join("settings.json"), settings.to_string()).unwrap();
-        let child = Command::new(env!("CARGO_BIN_EXE_telegram-bots"))
-            .args(["--instance", "fam", "daemon"])
-            .env("TELEGRAM_BOTS_API_URL", &tg.url)
-            .env("TELEGRAM_BOTS_TOKEN_FILE", dir.join("token"))
-            .env("TELEGRAM_BOTS_SETTINGS", dir.join("settings.json"))
-            .env("STATE_DIRECTORY", dir.join("state"))
-            .env("TELEGRAM_BOTS_SOCKET", dir.join("sock"))
-            .env("TELEGRAM_BOTS_ORCA_CLI", shared_orca())
-            .env("FAKE_ORCA_DIR", &dir)
-            .envs(env.iter().copied())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let bridge = Self { tg, dir, child };
+        let child = spawn_daemon(&tg, &dir, "fam", env);
+        let bridge = Self {
+            tg,
+            dir,
+            child,
+            instance: "fam",
+        };
         poll(|| bridge.dir.join("sock").exists().then_some(())).expect("daemon control socket");
         bridge.tg.wait_calls("getMe", 1);
         bridge
+    }
+
+    /// A plain (non-Orca) `agent` instance: no orca block, so `ask --async` is allowed.
+    pub fn start_agent() -> Self {
+        let tg = FakeTelegram::start();
+        let dir = std::env::temp_dir().join(format!(
+            "tb-agent-{}-{}",
+            std::process::id(),
+            rand_bump() + now() as i64
+        ));
+        fs::create_dir_all(dir.join("state")).unwrap();
+        fs::write(dir.join("token"), "TESTTOKEN").unwrap();
+        let settings = json!({
+            "instance": "agent", "chatIds": [DM_CHAT], "allowedUserIds": [ALLOWED],
+        });
+        fs::write(dir.join("settings.json"), settings.to_string()).unwrap();
+        let child = spawn_daemon(&tg, &dir, "agent", &[]);
+        let bridge = Self {
+            tg,
+            dir,
+            child,
+            instance: "agent",
+        };
+        poll(|| bridge.dir.join("sock").exists().then_some(())).expect("daemon control socket");
+        bridge
+    }
+
+    /// Kill the daemon and start it again on the same state dir and fake API.
+    pub fn restart(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = fs::remove_file(self.dir.join("sock"));
+        self.child = spawn_daemon(&self.tg, &self.dir, self.instance, &[]);
+        poll(|| self.dir.join("sock").exists().then_some(())).expect("daemon control socket");
+    }
+
+    /// Run the CLI; returns (exit code, stdout, stderr).
+    pub fn cli_code(&self, args: &[&str]) -> (i32, String, String) {
+        let out = Command::new(env!("CARGO_BIN_EXE_telegram-bots"))
+            .args(["--instance", self.instance])
+            .args(args)
+            .env("TELEGRAM_BOTS_SOCKET", self.socket())
+            .output()
+            .unwrap();
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    }
+
+    /// Arguments of every fake `orca` invocation so far.
+    pub fn orca_args(&self) -> Vec<String> {
+        fs::read_to_string(self.dir.join("orca-args"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
     }
 
     pub fn state_dir(&self) -> PathBuf {
@@ -543,7 +612,7 @@ impl Bridge {
     /// Run the CLI against the daemon (e.g. `post`, `notify`); returns stdout.
     pub fn cli(&self, args: &[&str]) -> String {
         let out = Command::new(env!("CARGO_BIN_EXE_telegram-bots"))
-            .args(["--instance", "fam"])
+            .args(["--instance", self.instance])
             .args(args)
             .env("TELEGRAM_BOTS_SOCKET", self.dir.join("sock"))
             .output()
@@ -606,7 +675,7 @@ impl Bridge {
     /// Run the CLI expecting failure; returns stderr.
     pub fn cli_fail(&self, args: &[&str]) -> String {
         let out = Command::new(env!("CARGO_BIN_EXE_telegram-bots"))
-            .args(["--instance", "fam"])
+            .args(["--instance", self.instance])
             .args(args)
             .env("TELEGRAM_BOTS_SOCKET", self.socket())
             .output()

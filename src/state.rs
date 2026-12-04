@@ -8,8 +8,29 @@ use serde::{Deserialize, Serialize};
 
 use crate::ipc::AskChoice;
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AskStatus {
+    Pending,
+    Answered,
+    Expired,
+    Cancelled,
+}
+
+impl AskStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Answered => "answered",
+            Self::Expired => "expired",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// A question sent to Telegram, persisted as `asks/<id>.json` in the state dir.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct PendingAsk {
+pub struct AskRecord {
     pub id: String,
     pub role: String,
     pub chat_id: i64,
@@ -17,15 +38,44 @@ pub struct PendingAsk {
     pub message_id: Option<i32>,
     /// Inline message id when sent via answerGuestQuery.
     pub inline_message_id: Option<String>,
-    /// Non-empty ⇒ only callback choices complete this ask.
+    /// Non-empty => only callback choices complete this ask.
     pub choice_ids: Vec<String>,
     /// Labels parallel to `choice_ids` (for settle text).
     #[serde(default)]
     pub choice_labels: Vec<String>,
-    pub created: String,
+    /// Message text as sent (used when the expired message is edited).
+    #[serde(default)]
+    pub body: String,
+    /// Created by `ask --async`: not reachable via `/a`, nobody blocks on it.
+    #[serde(default)]
+    pub is_async: bool,
+    /// Orca bot to hand the result to when the ask settles.
+    #[serde(default)]
+    pub wake_bot: Option<String>,
+    /// Wake handoff still owed (set on settle, cleared once delivered).
+    #[serde(default)]
+    pub wake_pending: bool,
+    pub created: u64,
+    pub expires_at: u64,
+    pub status: AskStatus,
+    /// Answer text or choice key once settled.
+    #[serde(default)]
+    pub result: Option<String>,
+    #[serde(default)]
+    pub settled_at: Option<u64>,
 }
 
-impl PendingAsk {
+/// Settled asks are kept this long so late `answer` polls still find them.
+const ASK_RETENTION_SECS: u64 = 24 * 3600;
+
+pub fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+impl AskRecord {
     pub fn choice_label(&self, choice_id: &str) -> Option<&str> {
         self.choice_ids
             .iter()
@@ -38,11 +88,6 @@ impl PendingAsk {
         let labels = choices.iter().map(|c| c.label.clone()).collect();
         (ids, labels)
     }
-}
-
-pub struct AskWaiter {
-    answer: Mutex<Option<Result<String, String>>>,
-    cv: Condvar,
 }
 
 pub struct Shared {
@@ -59,12 +104,10 @@ pub struct Shared {
     orca_last_update: Mutex<Option<i64>>,
     /// Button messages (chat_id, message_id) whose single press was claimed; oldest first.
     orca_pressed: Mutex<Vec<(i64, i32)>>,
-    /// message_id → ask id
-    by_message: Mutex<HashMap<i32, String>>,
-    /// inline_message_id → ask id
-    by_inline: Mutex<HashMap<String, String>>,
-    pending: Mutex<HashMap<String, PendingAsk>>,
-    waiters: Mutex<HashMap<String, Arc<AskWaiter>>>,
+    /// All known asks (pending and recently settled), mirrored in `asks/<id>.json`.
+    asks: Mutex<HashMap<String, AskRecord>>,
+    /// Notified whenever an ask settles.
+    asks_cv: Condvar,
     /// Guest query ids already answered (answerGuestQuery is one-shot); oldest first, persisted.
     consumed_guest_queries: Mutex<Vec<String>>,
     /// Chat ids seen as guest chats (bot not a member); cleared by a normal message there.
@@ -92,6 +135,46 @@ fn load_pressed(dir: &Path) -> Vec<(i64, i32)> {
             Some((c.parse().ok()?, m.parse().ok()?))
         })
         .collect()
+}
+
+fn asks_dir(dir: &Path) -> PathBuf {
+    dir.join("asks")
+}
+
+/// Load `asks/*.json`; unreadable or unparsable files are skipped (kept on disk for inspection),
+/// settled asks past retention are deleted.
+fn load_asks(dir: &Path) -> HashMap<String, AskRecord> {
+    let mut out = HashMap::new();
+    let Ok(entries) = fs::read_dir(asks_dir(dir)) else {
+        return out;
+    };
+    let now = unix_now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|e| e != "json") {
+            continue;
+        }
+        let record = fs::read_to_string(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|t| serde_json::from_str::<AskRecord>(&t).map_err(|e| e.to_string()));
+        match record {
+            Ok(r) if ask_retention_over(&r, now) => {
+                let _ = fs::remove_file(&path);
+            }
+            Ok(r) => {
+                out.insert(r.id.clone(), r);
+            }
+            Err(err) => log::warn!("skipping ask file {}: {err}", path.display()),
+        }
+    }
+    out
+}
+
+fn ask_retention_over(ask: &AskRecord, now: u64) -> bool {
+    ask.status != AskStatus::Pending
+        && ask
+            .settled_at
+            .is_some_and(|t| now >= t.saturating_add(ASK_RETENTION_SECS))
 }
 
 fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
@@ -182,10 +265,8 @@ impl Shared {
                 .unwrap_or(0),
             orca_last_update: Mutex::new(orca_last_update),
             orca_pressed: Mutex::new(load_pressed(dir)),
-            by_message: Mutex::new(HashMap::new()),
-            by_inline: Mutex::new(HashMap::new()),
-            pending: Mutex::new(HashMap::new()),
-            waiters: Mutex::new(HashMap::new()),
+            asks: Mutex::new(load_asks(dir)),
+            asks_cv: Condvar::new(),
             consumed_guest_queries: Mutex::new(load_guest_queries(dir)),
             guest_chats: Mutex::new(HashSet::new()),
         }))
@@ -332,102 +413,146 @@ impl Shared {
         Ok(true)
     }
 
-    pub fn register_ask(&self, ask: PendingAsk) -> Arc<AskWaiter> {
-        let waiter = Arc::new(AskWaiter {
-            answer: Mutex::new(None),
-            cv: Condvar::new(),
+    fn save_ask(&self, ask: &AskRecord) {
+        let dir = asks_dir(&self.dir);
+        let result = fs::create_dir_all(&dir).and_then(|()| {
+            let json = serde_json::to_vec(ask).map_err(std::io::Error::other)?;
+            write_atomic(&dir.join(format!("{}.json", ask.id)), &json)
         });
-        if let Some(message_id) = ask.message_id {
-            self.by_message
-                .lock()
-                .expect("by_message lock")
-                .insert(message_id, ask.id.clone());
+        if let Err(err) = result {
+            log::error!("could not persist ask {}: {err}", ask.id);
         }
-        if let Some(inline_id) = &ask.inline_message_id {
-            self.by_inline
-                .lock()
-                .expect("by_inline lock")
-                .insert(inline_id.clone(), ask.id.clone());
-        }
-        self.waiters
+    }
+
+    pub fn register_ask(&self, ask: AskRecord) {
+        self.save_ask(&ask);
+        self.asks
             .lock()
-            .expect("waiters lock")
-            .insert(ask.id.clone(), Arc::clone(&waiter));
-        self.pending
-            .lock()
-            .expect("pending lock")
+            .expect("asks lock")
             .insert(ask.id.clone(), ask);
-        waiter
     }
 
-    pub fn complete_ask(&self, ask_id: &str, result: Result<String, String>) -> bool {
-        let Some(waiter) = self.waiters.lock().expect("waiters lock").remove(ask_id) else {
-            return false;
-        };
-        if let Some(ask) = self.pending.lock().expect("pending lock").remove(ask_id) {
-            if let Some(message_id) = ask.message_id {
-                self.by_message
-                    .lock()
-                    .expect("by_message lock")
-                    .remove(&message_id);
-            }
-            if let Some(inline_id) = &ask.inline_message_id {
-                self.by_inline
-                    .lock()
-                    .expect("by_inline lock")
-                    .remove(inline_id);
-            }
+    /// Settle a pending ask (first caller wins). `Ok(key_or_text)` answers it (a choice key of
+    /// `cancel` makes it `cancelled`); `Err` expires it. Returns the settled record, or `None`
+    /// if unknown or already settled.
+    pub fn complete_ask(&self, ask_id: &str, result: Result<String, String>) -> Option<AskRecord> {
+        let mut asks = self.asks.lock().expect("asks lock");
+        let ask = asks.get_mut(ask_id)?;
+        if ask.status != AskStatus::Pending {
+            return None;
         }
-        *waiter.answer.lock().expect("answer lock") = Some(result);
-        waiter.cv.notify_all();
-        true
+        match result {
+            Ok(answer) => {
+                ask.status = if !ask.choice_ids.is_empty() && answer == "cancel" {
+                    AskStatus::Cancelled
+                } else {
+                    AskStatus::Answered
+                };
+                ask.result = Some(answer);
+            }
+            Err(_) => ask.status = AskStatus::Expired,
+        }
+        ask.settled_at = Some(unix_now());
+        ask.wake_pending = ask.wake_bot.is_some();
+        let settled = ask.clone();
+        self.save_ask(&settled);
+        self.asks_cv.notify_all();
+        Some(settled)
     }
 
-    pub fn pending_ask(&self, ask_id: &str) -> Option<PendingAsk> {
-        self.pending
+    /// Expire every pending ask past its deadline and delete settled asks past retention.
+    pub fn expire_due(&self, now: u64) -> Vec<AskRecord> {
+        let due: Vec<String> = {
+            let asks = self.asks.lock().expect("asks lock");
+            asks.values()
+                .filter(|a| a.status == AskStatus::Pending && now >= a.expires_at)
+                .map(|a| a.id.clone())
+                .collect()
+        };
+        let expired = due
+            .iter()
+            .filter_map(|id| self.complete_ask(id, Err("ask timed out".into())))
+            .collect();
+        let mut asks = self.asks.lock().expect("asks lock");
+        let old: Vec<String> = asks
+            .values()
+            .filter(|a| ask_retention_over(a, now))
+            .map(|a| a.id.clone())
+            .collect();
+        for id in old {
+            asks.remove(&id);
+            let _ = fs::remove_file(asks_dir(&self.dir).join(format!("{id}.json")));
+        }
+        expired
+    }
+
+    /// Mark the wake handoff for `ask_id` as delivered.
+    pub fn clear_wake(&self, ask_id: &str) {
+        let mut asks = self.asks.lock().expect("asks lock");
+        if let Some(ask) = asks.get_mut(ask_id) {
+            ask.wake_pending = false;
+            let saved = ask.clone();
+            self.save_ask(&saved);
+        }
+    }
+
+    /// Settled asks whose wake handoff was never delivered (e.g. daemon died first).
+    pub fn unwoken_asks(&self) -> Vec<AskRecord> {
+        self.asks
             .lock()
-            .expect("pending lock")
-            .get(ask_id)
+            .expect("asks lock")
+            .values()
+            .filter(|a| a.wake_pending && a.status != AskStatus::Pending)
             .cloned()
+            .collect()
+    }
+
+    /// The ask in any status.
+    pub fn ask(&self, ask_id: &str) -> Option<AskRecord> {
+        self.asks.lock().expect("asks lock").get(ask_id).cloned()
+    }
+
+    /// The ask only while it is still pending.
+    pub fn pending_ask(&self, ask_id: &str) -> Option<AskRecord> {
+        self.ask(ask_id).filter(|a| a.status == AskStatus::Pending)
     }
 
     pub fn ask_id_for_message(&self, message_id: i32) -> Option<String> {
-        self.by_message
+        self.asks
             .lock()
-            .expect("by_message lock")
-            .get(&message_id)
-            .cloned()
-    }
-
-    pub fn latest_ask_id(&self) -> Option<String> {
-        self.pending
-            .lock()
-            .expect("pending lock")
+            .expect("asks lock")
             .values()
-            .filter(|ask| ask.choice_ids.is_empty())
-            .max_by_key(|ask| ask.message_id.unwrap_or(0))
-            .map(|ask| ask.id.clone())
+            .find(|a| a.status == AskStatus::Pending && a.message_id == Some(message_id))
+            .map(|a| a.id.clone())
     }
 
-    pub fn wait_for_answer(waiter: &AskWaiter, timeout: Duration) -> Result<String, String> {
+    /// Newest open free-text ask that a bare `/a <answer>` may target (never async asks).
+    pub fn latest_ask_id(&self) -> Option<String> {
+        self.asks
+            .lock()
+            .expect("asks lock")
+            .values()
+            .filter(|a| a.status == AskStatus::Pending && a.choice_ids.is_empty() && !a.is_async)
+            .max_by_key(|a| a.message_id.unwrap_or(0))
+            .map(|a| a.id.clone())
+    }
+
+    /// Block until the ask settles or `timeout` passes; returns the ask as last seen
+    /// (`None` if unknown).
+    pub fn wait_settled(&self, ask_id: &str, timeout: Duration) -> Option<AskRecord> {
         let deadline = Instant::now() + timeout;
-        let mut guard = waiter.answer.lock().expect("answer lock");
+        let mut asks = self.asks.lock().expect("asks lock");
         loop {
-            if let Some(result) = guard.take() {
-                return result;
-            }
+            let ask = asks.get(ask_id)?;
             let now = Instant::now();
-            if now >= deadline {
-                return Err("ask timed out".into());
+            if ask.status != AskStatus::Pending || now >= deadline {
+                return Some(ask.clone());
             }
-            let (next, wait_result) = waiter.cv.wait_timeout(guard, deadline - now).expect("wait");
-            guard = next;
-            if wait_result.timed_out() {
-                if let Some(result) = guard.take() {
-                    return result;
-                }
-                return Err("ask timed out".into());
-            }
+            asks = self
+                .asks_cv
+                .wait_timeout(asks, deadline - now)
+                .expect("asks wait")
+                .0;
         }
     }
 }
@@ -447,8 +572,8 @@ mod tests {
         dir
     }
 
-    fn sample_ask(id: &str, message_id: i32) -> PendingAsk {
-        PendingAsk {
+    fn sample_ask(id: &str, message_id: i32) -> AskRecord {
+        AskRecord {
             id: id.into(),
             role: "agent".into(),
             chat_id: 1,
@@ -456,7 +581,15 @@ mod tests {
             inline_message_id: None,
             choice_ids: vec![],
             choice_labels: vec![],
-            created: "0".into(),
+            body: "q".into(),
+            is_async: false,
+            wake_bot: None,
+            wake_pending: false,
+            created: 0,
+            expires_at: unix_now() + 600,
+            status: AskStatus::Pending,
+            result: None,
+            settled_at: None,
         }
     }
 
@@ -477,13 +610,18 @@ mod tests {
     fn register_complete_and_wait() {
         let dir = temp_dir();
         let state = Shared::load(&dir).unwrap();
-        let waiter = state.register_ask(sample_ask("abc", 10));
+        state.register_ask(sample_ask("abc", 10));
         assert_eq!(state.ask_id_for_message(10).as_deref(), Some("abc"));
         assert_eq!(state.latest_ask_id().as_deref(), Some("abc"));
 
-        assert!(state.complete_ask("abc", Ok("yes".into())));
-        let answer = Shared::wait_for_answer(&waiter, Duration::from_secs(1)).unwrap();
-        assert_eq!(answer, "yes");
+        assert!(state.complete_ask("abc", Ok("yes".into())).is_some());
+        assert!(
+            state.complete_ask("abc", Ok("no".into())).is_none(),
+            "first wins"
+        );
+        let done = state.wait_settled("abc", Duration::from_secs(1)).unwrap();
+        assert_eq!(done.status, AskStatus::Answered);
+        assert_eq!(done.result.as_deref(), Some("yes"));
         assert!(state.ask_id_for_message(10).is_none());
         assert!(state.latest_ask_id().is_none());
         let _ = fs::remove_dir_all(&dir);
@@ -607,9 +745,11 @@ mod tests {
     fn wait_times_out() {
         let dir = temp_dir();
         let state = Shared::load(&dir).unwrap();
-        let waiter = state.register_ask(sample_ask("slow", 11));
-        let err = Shared::wait_for_answer(&waiter, Duration::from_millis(20)).unwrap_err();
-        assert!(err.contains("timed out"));
+        state.register_ask(sample_ask("slow", 11));
+        let ask = state
+            .wait_settled("slow", Duration::from_millis(20))
+            .unwrap();
+        assert_eq!(ask.status, AskStatus::Pending);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -617,8 +757,8 @@ mod tests {
     fn latest_ask_prefers_highest_message_id() {
         let dir = temp_dir();
         let state = Shared::load(&dir).unwrap();
-        let _ = state.register_ask(sample_ask("old", 1));
-        let _ = state.register_ask(sample_ask("new", 99));
+        state.register_ask(sample_ask("old", 1));
+        state.register_ask(sample_ask("new", 99));
         assert_eq!(state.latest_ask_id().as_deref(), Some("new"));
         let _ = fs::remove_dir_all(&dir);
     }
@@ -629,8 +769,8 @@ mod tests {
         let state = Shared::load(&dir).unwrap();
         let mut choice = sample_ask("choice", 50);
         choice.choice_ids = vec!["confirm".into()];
-        let _ = state.register_ask(choice);
-        let _ = state.register_ask(sample_ask("text", 10));
+        state.register_ask(choice);
+        state.register_ask(sample_ask("text", 10));
         assert_eq!(state.latest_ask_id().as_deref(), Some("text"));
         let _ = fs::remove_dir_all(&dir);
     }
@@ -666,20 +806,87 @@ mod tests {
     fn register_inline_ask() {
         let dir = temp_dir();
         let state = Shared::load(&dir).unwrap();
-        let ask = PendingAsk {
-            id: "inl".into(),
-            role: "agent".into(),
-            chat_id: 1,
-            message_id: None,
-            inline_message_id: Some("inline-1".into()),
-            choice_ids: vec!["confirm".into()],
-            choice_labels: vec!["Confirm".into()],
-            created: "0".into(),
-        };
-        let _ = state.register_ask(ask);
+        let mut ask = sample_ask("inl", 0);
+        ask.message_id = None;
+        ask.inline_message_id = Some("inline-1".into());
+        ask.choice_ids = vec!["confirm".into()];
+        ask.choice_labels = vec!["Confirm".into()];
+        state.register_ask(ask);
         assert!(state.pending_ask("inl").is_some());
-        assert!(state.complete_ask("inl", Ok("confirm".into())));
+        assert!(state.complete_ask("inl", Ok("confirm".into())).is_some());
         assert!(state.pending_ask("inl").is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn asks_persist_across_reload() {
+        let dir = temp_dir();
+        let state = Shared::load(&dir).unwrap();
+        state.register_ask(sample_ask("keep", 1));
+        state.register_ask(sample_ask("done", 2));
+        state.complete_ask("done", Ok("yes".into()));
+        let reloaded = Shared::load(&dir).unwrap();
+        assert_eq!(reloaded.ask("keep").unwrap().status, AskStatus::Pending);
+        assert_eq!(reloaded.ask_id_for_message(1).as_deref(), Some("keep"));
+        let done = reloaded.ask("done").unwrap();
+        assert_eq!(done.status, AskStatus::Answered);
+        assert_eq!(done.result.as_deref(), Some("yes"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancel_key_maps_to_cancelled_only_for_choices() {
+        let dir = temp_dir();
+        let state = Shared::load(&dir).unwrap();
+        let mut choice = sample_ask("c", 1);
+        choice.choice_ids = vec!["cancel".into()];
+        state.register_ask(choice);
+        state.register_ask(sample_ask("t", 2));
+        state.complete_ask("c", Ok("cancel".into()));
+        state.complete_ask("t", Ok("cancel".into()));
+        assert_eq!(state.ask("c").unwrap().status, AskStatus::Cancelled);
+        assert_eq!(state.ask("t").unwrap().status, AskStatus::Answered);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expire_due_expires_then_deletes_after_retention() {
+        let dir = temp_dir();
+        let state = Shared::load(&dir).unwrap();
+        let mut ask = sample_ask("old", 1);
+        ask.expires_at = 100;
+        state.register_ask(ask);
+        state.register_ask(sample_ask("live", 2));
+        let expired = state.expire_due(101);
+        assert_eq!(expired.len(), 1);
+        assert_eq!(state.ask("old").unwrap().status, AskStatus::Expired);
+        assert_eq!(state.ask("live").unwrap().status, AskStatus::Pending);
+        assert!(state.complete_ask("old", Ok("late".into())).is_none());
+        let settled = state.ask("old").unwrap().settled_at.unwrap();
+        state.expire_due(settled + ASK_RETENTION_SECS);
+        assert!(state.ask("old").is_none());
+        assert!(!dir.join("asks/old.json").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn latest_ask_skips_async_asks() {
+        let dir = temp_dir();
+        let state = Shared::load(&dir).unwrap();
+        let mut a = sample_ask("async", 50);
+        a.is_async = true;
+        state.register_ask(a);
+        assert!(state.latest_ask_id().is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_ask_file_is_skipped() {
+        let dir = temp_dir();
+        fs::create_dir_all(dir.join("asks")).unwrap();
+        fs::write(dir.join("asks/bad.json"), "{nope").unwrap();
+        let state = Shared::load(&dir).unwrap();
+        assert!(state.ask("bad").is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 }

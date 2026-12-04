@@ -248,6 +248,46 @@ impl Orca {
     }
 }
 
+/// Hand an ask result to `bot` as a plain handoff (no `--chat`, so Orca routes it as a new
+/// message). CLI: `TELEGRAM_BOTS_ORCA_CLI` (absolute) or `orca` on PATH.
+pub fn wake_bot(instance: &str, bot: &str, subject: &str, body: &str) -> Result<(), String> {
+    let cli = std::env::var("TELEGRAM_BOTS_ORCA_CLI")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "orca".into());
+    let mut cmd = Command::new(cli);
+    cmd.args([
+        "orchestration",
+        "send",
+        "--from",
+        &format!("telegram-bridge:{instance}"),
+        "--to",
+        &format!("bot:{bot}"),
+        "--type",
+        "handoff",
+        "--subject",
+        subject,
+        "--json",
+        "--body-file",
+        "-",
+    ]);
+    proc::run_with_input(cmd, Some(body.as_bytes().to_vec()), Duration::from_secs(30)).map(|_| ())
+}
+
+/// Body of an ask wake handoff: header line plus the result, fenced when it could be
+/// mistaken for a header.
+pub fn ask_result_body(instance: &str, ask_id: &str, status: &str, result: Option<&str>) -> String {
+    let header = format!("[telegram {instance} ask={ask_id} status={status}]");
+    match result {
+        None => format!("{header}\n"),
+        Some(text) if needs_fence(text) => {
+            let fence = fence_for(text);
+            format!("{header}\n{fence}text\n{text}\n{fence}\n")
+        }
+        Some(text) => format!("{header}\n{text}\n"),
+    }
+}
+
 /// Orca answers a send to a chat it does not list with `<bot> has no chat <id>, ...`.
 fn is_missing_chat_error(err: &str) -> bool {
     err.contains("has no chat")

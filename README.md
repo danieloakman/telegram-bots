@@ -52,7 +52,7 @@ from `TELEGRAM_BOTS_INSTANCE`.
 
 When any `--choice id=Label` is present, the ask shows an inline keyboard and
 the printed answer is the **choice id** (e.g. `confirm`). Without `--choice`,
-reply to the ask message or send `/a <answer>` as before.
+reply to the ask message; that reply is the answer.
 
 On an instance with `orca` set, `ask --choice` does not block: it posts the
 buttons, prints the message id and returns. See "Button presses" under Orca route.
@@ -73,7 +73,7 @@ Answering:
 
 - With `--choice`, only a button press counts.
 - Without `--choice`, only a Telegram **Reply** to the ask message counts (the DM
-  says so). Bare messages and `/a` are ignored for async asks.
+  says so). Bare messages are ignored.
 - Who may answer is the instance `allowedUserIds` gate. Any local process that can
   reach the socket can create and read asks (like `notify`); there is no per-caller auth.
 - First answer wins. On answer or expiry the DM is edited and loses its buttons;

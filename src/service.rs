@@ -374,7 +374,7 @@ impl App {
             if let Some(ask_id) = state.ask_id_for_message(reply.message_id) {
                 if let Some(ask) = state.pending_ask(&ask_id) {
                     if ask.choice_ids.is_empty() {
-                        let answer = strip_answer_prefix(text).to_string();
+                        let answer = text.trim().to_string();
                         self.settle_ask(
                             state,
                             &ask_id,
@@ -385,38 +385,6 @@ impl App {
                     }
                 }
             }
-        }
-
-        // /a <answer> or /answer <answer> against the latest open free-text ask.
-        if let Some(rest) = text
-            .strip_prefix("/a ")
-            .or_else(|| text.strip_prefix("/answer "))
-            .or_else(|| {
-                if text == "/a" || text == "/answer" {
-                    Some("")
-                } else {
-                    None
-                }
-            })
-        {
-            let answer = rest.trim();
-            if answer.is_empty() {
-                let _ =
-                    self.telegram
-                        .send(chat_id, "Usage: /a <answer> (or reply to the ask)", None);
-                return Ok(());
-            }
-            let Some(ask_id) = state.latest_ask_id() else {
-                let _ = self.telegram.send(chat_id, "No open ask to answer.", None);
-                return Ok(());
-            };
-            self.settle_ask(
-                state,
-                &ask_id,
-                Ok(answer.to_string()),
-                &format!("✅ recorded answer for `{ask_id}`"),
-            );
-            return Ok(());
         }
 
         let uid = user_id.map(|id| id as i64);
@@ -1356,7 +1324,7 @@ impl App {
         let mut lines = vec![
             format!("Telegram bot `{}`.", self.settings.instance),
             "Automation can notify and ask here.".into(),
-            "Reply to an ask, or send `/a <answer>`.".into(),
+            "Reply to an ask message to answer it.".into(),
         ];
         if !self.settings.commands.is_empty() {
             lines.push(String::new());
@@ -1386,7 +1354,7 @@ impl App {
         role: Option<&str>,
         text: &str,
     ) -> Result<Option<i32>, String> {
-        let body = format_message(role, text, None, false, false);
+        let body = format_message(role, text, None, false);
         if let Some(qid) = guest_query_id {
             return self.answer_guest_once(state, qid, &body).map(|()| None);
         }
@@ -1619,13 +1587,7 @@ impl App {
             return Err("--async is not supported on guest queries or Orca instances".into());
         }
         let ask_id = short_id();
-        let body = format_message(
-            opts.role,
-            opts.text,
-            Some(&ask_id),
-            has_choices,
-            opts.is_async,
-        );
+        let body = format_message(opts.role, opts.text, Some(&ask_id), has_choices);
         let chat_id = match opts.chat_id {
             Some(id) => id,
             None => self.primary_chat()?,
@@ -1854,27 +1816,16 @@ fn format_message(
     text: &str,
     ask_id: Option<&str>,
     has_choices: bool,
-    is_async: bool,
 ) -> String {
     match ask_id {
         // Choice asks: prompt only — buttons carry the action; no [role]/id chrome.
         Some(_) if has_choices => text.to_string(),
-        Some(_) if is_async => format!("{text}\n\nReply to this message to answer."),
-        Some(_) => {
-            format!("{text}\n\nReply to this message, or `/a <answer>`.")
-        }
+        Some(_) => format!("{text}\n\nReply to this message to answer."),
         None => match role {
             Some(role) => format!("[{role}]\n{text}"),
             None => text.to_string(),
         },
     }
-}
-
-fn strip_answer_prefix(text: &str) -> &str {
-    text.strip_prefix("/a ")
-        .or_else(|| text.strip_prefix("/answer "))
-        .unwrap_or(text)
-        .trim()
 }
 
 fn short_id() -> String {
@@ -1936,32 +1887,26 @@ mod tests {
     #[test]
     fn format_message_notice() {
         assert_eq!(
-            format_message(Some("vuln-monitor"), "build finished", None, false, false),
+            format_message(Some("vuln-monitor"), "build finished", None, false),
             "[vuln-monitor]\nbuild finished"
         );
     }
 
     #[test]
     fn format_message_ask_is_prompt_plus_reply_hint() {
-        let body = format_message(Some("agent"), "Ship it?", Some("abcd1234"), false, false);
-        assert_eq!(body, "Ship it?\n\nReply to this message, or `/a <answer>`.");
+        let body = format_message(Some("agent"), "Ship it?", Some("abcd1234"), false);
+        assert_eq!(body, "Ship it?\n\nReply to this message to answer.");
     }
 
     #[test]
     fn format_message_choice_ask_is_prompt_only() {
-        let body = format_message(
-            Some("agent"),
-            "Add task?\nhi",
-            Some("abcd1234"),
-            true,
-            false,
-        );
+        let body = format_message(Some("agent"), "Add task?\nhi", Some("abcd1234"), true);
         assert_eq!(body, "Add task?\nhi");
     }
 
     #[test]
     fn format_message_without_role_has_no_prefix() {
-        assert_eq!(format_message(None, "hi", None, false, false), "hi");
+        assert_eq!(format_message(None, "hi", None, false), "hi");
     }
 
     fn message_json(extra: &str) -> Message {
@@ -2436,13 +2381,6 @@ mod tests {
         app.route_orca(&old, "old-but-new-id", Some(42), None, 6, &state);
         wait_for_text(&dir, "old-but-new-id");
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn strip_answer_prefix_variants() {
-        assert_eq!(strip_answer_prefix("/a yes"), "yes");
-        assert_eq!(strip_answer_prefix("/answer yes"), "yes");
-        assert_eq!(strip_answer_prefix("plain"), "plain");
     }
 
     #[test]

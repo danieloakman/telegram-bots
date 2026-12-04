@@ -111,9 +111,8 @@ fn free_text_needs_explicit_reply() {
         text_of(&b, mid),
         "Which port?\n\nReply to this message to answer."
     );
-    // Bare messages and /a do not answer an async ask.
+    // Bare messages do not answer an async ask.
     b.tg.dm(ALLOWED, "8080");
-    b.tg.dm(ALLOWED, "/a 8080");
     b.tg.dm(ALLOWED, "sentinel");
     thread::sleep(Duration::from_millis(600));
     assert_eq!(b.cli_code(&["answer", &id]).0, 2);
@@ -260,4 +259,25 @@ fn async_rejected_on_orca_instance() {
     let err = b.cli_fail(&["ask", "--async", "--choice", "yes=Yes", "Go?"]);
     assert!(err.contains("not supported"), "{err}");
     assert!(b.tg.calls("sendMessage").is_empty());
+}
+
+#[test]
+fn blocking_free_text_ask_answered_only_by_reply() {
+    let b = Bridge::start_agent();
+    thread::scope(|s| {
+        let h = s.spawn(|| b.cli(&["ask", "--timeout", "30", "Which port?"]));
+        b.tg.wait_calls("sendMessage", 1);
+        let mid = b.tg.last_message_id();
+        assert_eq!(
+            text_of(&b, mid),
+            "Which port?\n\nReply to this message to answer."
+        );
+        // Bare `/a x` is an ordinary unrelated message now.
+        b.tg.dm(ALLOWED, "/a nope");
+        b.tg.dm(ALLOWED, "/answer nope");
+        thread::sleep(Duration::from_millis(600));
+        assert!(!h.is_finished());
+        b.tg.reply_to_bot(DM_CHAT, ALLOWED, "port 9090", mid);
+        assert_eq!(h.join().unwrap().trim(), "port 9090");
+    });
 }

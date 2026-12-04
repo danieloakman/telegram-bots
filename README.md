@@ -52,7 +52,7 @@ from `TELEGRAM_BOTS_INSTANCE`.
 
 When any `--choice id=Label` is present, the ask shows an inline keyboard and
 the printed answer is the **choice id** (e.g. `confirm`). Without `--choice`,
-reply to the ask message or send `/a <answer>` as before.
+reply to the ask message; that reply is the answer.
 
 On an instance with `orca` set, `ask --choice` does not block: it posts the
 buttons, prints the message id and returns. See "Button presses" under Orca route.

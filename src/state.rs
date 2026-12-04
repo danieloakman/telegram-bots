@@ -620,17 +620,6 @@ impl Shared {
             .map(|a| a.id.clone())
     }
 
-    /// Newest open free-text ask that a bare `/a <answer>` may target (never async asks).
-    pub fn latest_ask_id(&self) -> Option<String> {
-        self.asks
-            .lock()
-            .expect("asks lock")
-            .values()
-            .filter(|a| a.status == AskStatus::Pending && a.choice_ids.is_empty() && !a.is_async)
-            .max_by_key(|a| a.message_id.unwrap_or(0))
-            .map(|a| a.id.clone())
-    }
-
     /// Block until the ask settles or `timeout` passes; returns the ask as last seen
     /// (`None` if unknown).
     pub fn wait_settled(&self, ask_id: &str, timeout: Duration) -> Option<AskRecord> {
@@ -708,7 +697,6 @@ mod tests {
         let state = Shared::load(&dir).unwrap();
         state.register_ask(sample_ask("abc", 10));
         assert_eq!(state.ask_id_for_message(10).as_deref(), Some("abc"));
-        assert_eq!(state.latest_ask_id().as_deref(), Some("abc"));
 
         assert!(state.complete_ask("abc", Ok("yes".into())).is_some());
         assert!(
@@ -719,7 +707,6 @@ mod tests {
         assert_eq!(done.status, AskStatus::Answered);
         assert_eq!(done.result.as_deref(), Some("yes"));
         assert!(state.ask_id_for_message(10).is_none());
-        assert!(state.latest_ask_id().is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -850,28 +837,6 @@ mod tests {
     }
 
     #[test]
-    fn latest_ask_prefers_highest_message_id() {
-        let dir = temp_dir();
-        let state = Shared::load(&dir).unwrap();
-        state.register_ask(sample_ask("old", 1));
-        state.register_ask(sample_ask("new", 99));
-        assert_eq!(state.latest_ask_id().as_deref(), Some("new"));
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn latest_ask_skips_choice_asks() {
-        let dir = temp_dir();
-        let state = Shared::load(&dir).unwrap();
-        let mut choice = sample_ask("choice", 50);
-        choice.choice_ids = vec!["confirm".into()];
-        state.register_ask(choice);
-        state.register_ask(sample_ask("text", 10));
-        assert_eq!(state.latest_ask_id().as_deref(), Some("text"));
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn guest_chat_tracking() {
         let dir = temp_dir();
         let state = Shared::load(&dir).unwrap();
@@ -962,17 +927,6 @@ mod tests {
         state.expire_due(settled + ASK_RETENTION_SECS);
         assert!(state.ask("old").is_none());
         assert!(!dir.join("asks/old.json").exists());
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn latest_ask_skips_async_asks() {
-        let dir = temp_dir();
-        let state = Shared::load(&dir).unwrap();
-        let mut a = sample_ask("async", 50);
-        a.is_async = true;
-        state.register_ask(a);
-        assert!(state.latest_ask_id().is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -85,6 +85,11 @@ chat, when the ask is answered, cancelled or expires. The daemon runs
 `orca orchestration send --to bot:<name>` using `TELEGRAM_BOTS_ORCA_CLI` (absolute path)
 or `orca` on its PATH. Default is poll only.
 
+Without `--wake-chat` the handoff lands in the bot's Home chat. `--wake-chat <chat-id>`
+(needs `--wake-bot`) passes `--chat <id>` to `orca orchestration send`, so it lands in that
+chat of the bot instead. Orca exposes no env var with the current chat id: an asker finds
+it by running `orca bot chats` from its own chat (the row marked `"self": true`).
+
 Asks live in `<state dir>/asks/<id>.json`, survive daemon restarts, and are deleted 24h
 after they settle. `--timeout` (default 600 s) sets the expiry. Never put secrets in ask
 text: it goes to Telegram and into that file.

@@ -52,6 +52,9 @@ pub struct AskRecord {
     /// Orca bot to hand the result to when the ask settles.
     #[serde(default)]
     pub wake_bot: Option<String>,
+    /// Orca chat of `wake_bot` that gets the handoff; `None` means its Home chat.
+    #[serde(default)]
+    pub wake_chat: Option<String>,
     /// Wake handoff still owed (set on settle, cleared once delivered).
     #[serde(default)]
     pub wake_pending: bool,
@@ -552,7 +555,13 @@ impl Shared {
 
     /// Claim the wake for `ask_id`: false if one is in flight or still backing off.
     pub fn claim_wake(&self, ask_id: &str) -> bool {
+        // Lock order is asks then wakes everywhere (see `clear_wake`).
+        let asks = self.asks.lock().expect("asks lock");
         let mut wakes = self.wakes.lock().expect("wakes lock");
+        // A sweeper snapshot can predate the delivery: never re-wake a delivered ask.
+        if asks.get(ask_id).is_some_and(|a| !a.wake_pending) {
+            return false;
+        }
         let now = Instant::now();
         match wakes.get(ask_id) {
             Some((_, not_before)) if *not_before > now => false,
@@ -581,13 +590,14 @@ impl Shared {
 
     /// Mark the wake handoff for `ask_id` as delivered.
     pub fn clear_wake(&self, ask_id: &str) {
-        self.wakes.lock().expect("wakes lock").remove(ask_id);
+        // Flag and claim change together under the asks lock (asks then wakes).
         let mut asks = self.asks.lock().expect("asks lock");
         if let Some(ask) = asks.get_mut(ask_id) {
             ask.wake_pending = false;
             let saved = ask.clone();
             self.save_ask(&saved);
         }
+        self.wakes.lock().expect("wakes lock").remove(ask_id);
     }
 
     /// Settled asks whose wake handoff was never delivered (e.g. daemon died first).
@@ -645,6 +655,8 @@ impl Shared {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use std::thread;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_dir() -> PathBuf {
@@ -669,6 +681,7 @@ mod tests {
             body: "q".into(),
             is_async: false,
             wake_bot: None,
+            wake_chat: None,
             wake_pending: false,
             created: 0,
             expires_at: unix_now() + 600,
@@ -975,6 +988,51 @@ mod tests {
         assert!(state
             .wait_settled("0a1b2c3d", Duration::from_secs(u64::MAX))
             .is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delivered_wake_cannot_be_reclaimed_from_stale_snapshot() {
+        let dir = temp_dir();
+        let state = Shared::load(&dir).unwrap();
+        let mut ask = sample_ask("0a1b2c3d", 1);
+        ask.wake_bot = Some("Pax".into());
+        state.register_ask(ask);
+        state.complete_ask("0a1b2c3d", Ok("yes".into()));
+        let stale = state.unwoken_asks();
+        assert_eq!(stale.len(), 1);
+        assert!(state.claim_wake("0a1b2c3d"));
+        state.clear_wake("0a1b2c3d");
+        // The sweeper acts on its pre-delivery snapshot: must not send a second handoff.
+        assert!(!state.claim_wake(&stale[0].id));
+        assert!(state.unwoken_asks().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_claim_and_clear_do_not_deadlock() {
+        let dir = temp_dir();
+        let state = Arc::new(Shared::load(&dir).unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        for t in 0..4 {
+            let state = Arc::clone(&state);
+            let tx = tx.clone();
+            thread::spawn(move || {
+                for i in 0..300 {
+                    let id = format!("{:08x}", i % 5);
+                    if t % 2 == 0 {
+                        state.claim_wake(&id);
+                    } else {
+                        state.clear_wake(&id);
+                    }
+                }
+                tx.send(()).unwrap();
+            });
+        }
+        for _ in 0..4 {
+            rx.recv_timeout(Duration::from_secs(20))
+                .expect("claim_wake/clear_wake deadlocked");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

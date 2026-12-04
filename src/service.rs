@@ -125,6 +125,8 @@ pub struct AskOpts<'a> {
     pub is_async: bool,
     /// Orca bot to hand the result to once the ask settles.
     pub wake_bot: Option<&'a str>,
+    /// Chat of the wake bot to land the handoff in (default: its Home chat).
+    pub wake_chat: Option<&'a str>,
 }
 
 struct CommandCtx<'a> {
@@ -1568,8 +1570,17 @@ impl App {
             done.result.as_deref(),
         );
         let subject = format!("Telegram ask {} {status}", done.id);
-        match orca::wake_bot(&self.settings.instance, bot, &subject, &body) {
-            Ok(()) => state.clear_wake(&done.id),
+        match orca::wake_bot(
+            &self.settings.instance,
+            bot,
+            done.wake_chat.as_deref(),
+            &subject,
+            &body,
+        ) {
+            Ok(()) => {
+                log::info!("woke {bot} for ask {} ({status})", done.id);
+                state.clear_wake(&done.id);
+            }
             Err(err) => {
                 state.wake_failed(&done.id);
                 log::error!("wake {bot} for ask {} failed: {err}", done.id);
@@ -1615,6 +1626,7 @@ impl App {
             body: body.clone(),
             is_async: opts.is_async,
             wake_bot: opts.wake_bot.map(str::to_string),
+            wake_chat: opts.wake_chat.map(str::to_string),
             wake_pending: false,
             created,
             expires_at: created.saturating_add(opts.timeout.as_secs()),
@@ -2110,6 +2122,7 @@ mod tests {
                     guest_query_id: Some("gq-1"),
                     is_async: false,
                     wake_bot: None,
+                    wake_chat: None,
                 },
             )
             .unwrap_err();

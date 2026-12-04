@@ -45,6 +45,9 @@ pub enum Request {
         /// Orca bot to hand the result to when the ask settles.
         #[serde(default)]
         wake_bot: Option<String>,
+        /// Orca chat id of the wake bot to land the handoff in (default: its Home chat).
+        #[serde(default)]
+        wake_chat: Option<String>,
     },
     /// State of a stored ask; with `wait_sec`, blocks until it settles or the wait ends.
     Answer {
@@ -309,6 +312,7 @@ fn handle_client(stream: UnixStream, app: &Arc<App>, state: &Arc<Shared>) -> Res
             guest_query_id,
             is_async,
             wake_bot,
+            wake_chat,
         } => {
             let choices = choices.unwrap_or_default();
             // Guest asks keep the blocking path: their reply goes through answerGuestQuery.
@@ -321,9 +325,14 @@ fn handle_client(stream: UnixStream, app: &Arc<App>, state: &Arc<Shared>) -> Res
                 guest_query_id: guest_query_id.as_deref(),
                 is_async,
                 wake_bot: wake_bot.as_deref(),
+                wake_chat: wake_chat.as_deref(),
             };
             if let Some(bad) = wake_bot.as_deref().filter(|b| !valid_bot_name(b)) {
                 Response::err(format!("invalid --wake-bot name {bad:?}"))
+            } else if let Some(bad) = wake_chat.as_deref().filter(|c| !valid_bot_name(c)) {
+                Response::err(format!("invalid --wake-chat id {bad:?}"))
+            } else if wake_chat.is_some() && wake_bot.is_none() {
+                Response::err("--wake-chat requires --wake-bot")
             } else if wake_bot.is_some() && !is_async {
                 Response::err("--wake-bot requires --async")
             } else if is_async {
@@ -464,8 +473,9 @@ mod tests {
                 guest_query_id,
                 is_async,
                 wake_bot,
+                wake_chat,
             } => {
-                assert!(!is_async && wake_bot.is_none());
+                assert!(!is_async && wake_bot.is_none() && wake_chat.is_none());
                 assert_eq!(text, "Ship it?");
                 assert_eq!(role.as_deref(), Some("agent"));
                 assert_eq!(timeout_sec, 600);
@@ -497,6 +507,7 @@ mod tests {
             guest_query_id: Some("gq-1".into()),
             is_async: false,
             wake_bot: None,
+            wake_chat: None,
         };
         let json = serde_json::to_string(&request).unwrap();
         assert!(json.contains(r#""cmd":"ask""#));

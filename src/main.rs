@@ -68,6 +68,10 @@ enum Command {
         /// or expired. Needs the `orca` CLI for the daemon (TELEGRAM_BOTS_ORCA_CLI or PATH).
         #[arg(long, value_name = "BOT", requires = "is_async")]
         wake_bot: Option<String>,
+        /// With --wake-bot: land the handoff in this Orca chat of the bot (an id from
+        /// `orca bot chats`) instead of its Home chat.
+        #[arg(long, value_name = "CHAT_ID", requires = "wake_bot")]
+        wake_chat: Option<String>,
         /// Destination chat (default: TELEGRAM_BOTS_CHAT_ID, else settings chatIds[0]).
         #[arg(long, env = "TELEGRAM_BOTS_CHAT_ID")]
         chat_id: Option<i64>,
@@ -208,6 +212,7 @@ fn run() -> Result<(), String> {
             guest_query_id,
             is_async,
             wake_bot,
+            wake_chat,
             text,
         } => {
             let text = message_text(text)?;
@@ -226,6 +231,7 @@ fn run() -> Result<(), String> {
                     guest_query_id,
                     is_async,
                     wake_bot,
+                    wake_chat,
                 },
             )?;
             if !response.ok {

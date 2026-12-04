@@ -111,9 +111,8 @@ fn free_text_needs_explicit_reply() {
         text_of(&b, mid),
         "Which port?\n\nReply to this message to answer."
     );
-    // Bare messages and /a do not answer an async ask.
+    // Bare messages do not answer an async ask.
     b.tg.dm(ALLOWED, "8080");
-    b.tg.dm(ALLOWED, "/a 8080");
     b.tg.dm(ALLOWED, "sentinel");
     thread::sleep(Duration::from_millis(600));
     assert_eq!(b.cli_code(&["answer", &id]).0, 2);

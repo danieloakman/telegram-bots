@@ -46,7 +46,7 @@ pub struct AskRecord {
     /// Message text as sent (used when the expired message is edited).
     #[serde(default)]
     pub body: String,
-    /// Created by `ask --async`: not reachable via `/a`, nobody blocks on it.
+    /// Created by `ask --async`: nobody blocks on it.
     #[serde(default)]
     pub is_async: bool,
     /// Orca bot to hand the result to when the ask settles.

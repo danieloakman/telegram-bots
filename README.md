@@ -73,7 +73,7 @@ Answering:
 
 - With `--choice`, only a button press counts.
 - Without `--choice`, only a Telegram **Reply** to the ask message counts (the DM
-  says so). Bare messages and `/a` are ignored for async asks.
+  says so). Bare messages are ignored.
 - Who may answer is the instance `allowedUserIds` gate. Any local process that can
   reach the socket can create and read asks (like `notify`); there is no per-caller auth.
 - First answer wins. On answer or expiry the DM is edited and loses its buttons;

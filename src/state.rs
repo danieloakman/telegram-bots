@@ -52,6 +52,9 @@ pub struct AskRecord {
     /// Orca bot to hand the result to when the ask settles.
     #[serde(default)]
     pub wake_bot: Option<String>,
+    /// Orca chat of `wake_bot` that gets the handoff; `None` means its Home chat.
+    #[serde(default)]
+    pub wake_chat: Option<String>,
     /// Wake handoff still owed (set on settle, cleared once delivered).
     #[serde(default)]
     pub wake_pending: bool,
@@ -553,6 +556,16 @@ impl Shared {
     /// Claim the wake for `ask_id`: false if one is in flight or still backing off.
     pub fn claim_wake(&self, ask_id: &str) -> bool {
         let mut wakes = self.wakes.lock().expect("wakes lock");
+        // A sweeper snapshot can predate the delivery: never re-wake a delivered ask.
+        let delivered = self
+            .asks
+            .lock()
+            .expect("asks lock")
+            .get(ask_id)
+            .is_some_and(|a| !a.wake_pending);
+        if delivered {
+            return false;
+        }
         let now = Instant::now();
         match wakes.get(ask_id) {
             Some((_, not_before)) if *not_before > now => false,
@@ -581,13 +594,16 @@ impl Shared {
 
     /// Mark the wake handoff for `ask_id` as delivered.
     pub fn clear_wake(&self, ask_id: &str) {
-        self.wakes.lock().expect("wakes lock").remove(ask_id);
-        let mut asks = self.asks.lock().expect("asks lock");
-        if let Some(ask) = asks.get_mut(ask_id) {
-            ask.wake_pending = false;
-            let saved = ask.clone();
-            self.save_ask(&saved);
+        // Flag first, claim second: a claim can then never succeed on a delivered ask.
+        {
+            let mut asks = self.asks.lock().expect("asks lock");
+            if let Some(ask) = asks.get_mut(ask_id) {
+                ask.wake_pending = false;
+                let saved = ask.clone();
+                self.save_ask(&saved);
+            }
         }
+        self.wakes.lock().expect("wakes lock").remove(ask_id);
     }
 
     /// Settled asks whose wake handoff was never delivered (e.g. daemon died first).
@@ -669,6 +685,7 @@ mod tests {
             body: "q".into(),
             is_async: false,
             wake_bot: None,
+            wake_chat: None,
             wake_pending: false,
             created: 0,
             expires_at: unix_now() + 600,
@@ -975,6 +992,24 @@ mod tests {
         assert!(state
             .wait_settled("0a1b2c3d", Duration::from_secs(u64::MAX))
             .is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delivered_wake_cannot_be_reclaimed_from_stale_snapshot() {
+        let dir = temp_dir();
+        let state = Shared::load(&dir).unwrap();
+        let mut ask = sample_ask("0a1b2c3d", 1);
+        ask.wake_bot = Some("Pax".into());
+        state.register_ask(ask);
+        state.complete_ask("0a1b2c3d", Ok("yes".into()));
+        let stale = state.unwoken_asks();
+        assert_eq!(stale.len(), 1);
+        assert!(state.claim_wake("0a1b2c3d"));
+        state.clear_wake("0a1b2c3d");
+        // The sweeper acts on its pre-delivery snapshot: must not send a second handoff.
+        assert!(!state.claim_wake(&stale[0].id));
+        assert!(state.unwoken_asks().is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 

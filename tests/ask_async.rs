@@ -199,6 +199,38 @@ fn wake_bot_gets_plain_handoff_on_answer() {
 }
 
 #[test]
+fn wake_chat_pins_handoff_to_chat() {
+    let b = Bridge::start_agent();
+    let (id, mid) = ask_choices(&b, &["--wake-bot", "Pax", "--wake-chat", "chat-1234"]);
+    press(&b, mid, ALLOWED, &id, "yes");
+    b.wait_handoffs(1);
+    let args = b.orca_args();
+    assert_eq!(args.len(), 1, "exactly one send: {args:?}");
+    assert!(
+        args[0].contains("--to bot:Pax --chat chat-1234"),
+        "{args:?}"
+    );
+}
+
+#[test]
+fn wake_chat_validation() {
+    let b = Bridge::start_agent();
+    let (code, _, _) = b.cli_code(&["ask", "--async", "--wake-chat", "c1", "hi"]);
+    assert_ne!(code, 0, "--wake-chat requires --wake-bot");
+    let (code, _, err) = b.cli_code(&[
+        "ask",
+        "--async",
+        "--wake-bot",
+        "Pax",
+        "--wake-chat",
+        "a b",
+        "hi",
+    ]);
+    assert_eq!(code, 1);
+    assert!(err.contains("invalid --wake-chat"), "{err}");
+}
+
+#[test]
 fn wake_bot_on_expiry_and_free_text() {
     let b = Bridge::start_agent();
     let (id, _) = ask_choices(&b, &["--wake-bot", "Pax", "--timeout", "1"]);

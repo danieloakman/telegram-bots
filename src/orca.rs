@@ -248,9 +248,15 @@ impl Orca {
     }
 }
 
-/// Hand an ask result to `bot` as a plain handoff (no `--chat`, so Orca routes it as a new
-/// message). CLI: `TELEGRAM_BOTS_ORCA_CLI` (absolute) or `orca` on PATH.
-pub fn wake_bot(instance: &str, bot: &str, subject: &str, body: &str) -> Result<(), String> {
+/// Hand an ask result to `bot` as a plain handoff. Without `chat` Orca lands it in the bot's
+/// Home chat; with one, in that chat. CLI: `TELEGRAM_BOTS_ORCA_CLI` (absolute) or `orca` on PATH.
+pub fn wake_bot(
+    instance: &str,
+    bot: &str,
+    chat: Option<&str>,
+    subject: &str,
+    body: &str,
+) -> Result<(), String> {
     let cli = std::env::var("TELEGRAM_BOTS_ORCA_CLI")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -263,6 +269,11 @@ pub fn wake_bot(instance: &str, bot: &str, subject: &str, body: &str) -> Result<
         &format!("telegram-bridge:{instance}"),
         "--to",
         &format!("bot:{bot}"),
+    ]);
+    if let Some(chat) = chat {
+        cmd.args(["--chat", chat]);
+    }
+    cmd.args([
         "--type",
         "handoff",
         "--subject",

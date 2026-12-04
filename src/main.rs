@@ -110,17 +110,12 @@ enum Command {
     },
     /// Check the daemon control socket.
     Ping,
-    /// Print an agent skill (SKILL.md) to stdout: `telegram-msg` (default) or `ask-dan`.
-    Skill {
-        #[arg(value_parser = ["telegram-msg", "ask-dan"], default_value = "telegram-msg")]
-        name: String,
-    },
+    /// Print the `telegram-msg` agent skill (SKILL.md) to stdout.
+    Skill,
 }
 
 /// Agent skill describing how to read and answer Orca-routed Telegram messages.
 const SKILL_MD: &str = include_str!("../skills/telegram-msg/SKILL.md");
-/// Agent skill for asking the owner a question and blocking on the answer.
-const ASK_DAN_SKILL_MD: &str = include_str!("../skills/ask-dan/SKILL.md");
 
 fn parse_button(raw: &str) -> Result<Button, String> {
     let (label, data) = raw
@@ -280,15 +275,8 @@ fn run() -> Result<(), String> {
             }
         }
         Command::Ping => client_call(instance.as_deref(), Request::Ping),
-        Command::Skill { name } => {
-            print!(
-                "{}",
-                if name == "ask-dan" {
-                    ASK_DAN_SKILL_MD
-                } else {
-                    SKILL_MD
-                }
-            );
+        Command::Skill => {
+            print!("{SKILL_MD}");
             Ok(())
         }
     }

@@ -2544,6 +2544,13 @@ mod tests {
         let body = "[telegram fam chat=1 user=42 action=button-pressed]\nid=yes label=Confirm\n";
         wait_for_stdin(&dir, body);
         assert_eq!(send_count(&dir), 1, "stranger and duplicate dropped");
+        // The chat is linked just after the send returns; wait for it.
+        for _ in 0..200 {
+            if state.orca_chat(1).is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
         assert_eq!(state.orca_chat(1).as_deref(), Some("c-new"));
         let _ = std::fs::remove_dir_all(&dir);
     }

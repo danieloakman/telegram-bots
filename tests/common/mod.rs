@@ -434,8 +434,10 @@ fn rand_bump() -> i64 {
     N.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Poll every 25ms for up to 30s. A ready condition returns on the next slice;
+/// the window covers a daemon stalled behind a heavy Nix build.
 pub fn poll<T>(mut f: impl FnMut() -> Option<T>) -> Option<T> {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
         if let Some(v) = f() {
             return Some(v);
@@ -528,7 +530,9 @@ impl Bridge {
         fs::write(dir.join("token"), "TESTTOKEN").unwrap();
         let settings = json!({
             "instance": "fam", "chatIds": [DM_CHAT], "allowedUserIds": [ALLOWED],
-            "guestMode": guest_mode, "orca": {"bot": "BrownFam", "timeoutSec": 10, "sendDirs": send_dirs, "ack": ack},
+            // 30s is the production default. 10s can kill the fake CLI under a loaded
+            // Nix build before it records the handoff.
+            "guestMode": guest_mode, "orca": {"bot": "BrownFam", "timeoutSec": 30, "sendDirs": send_dirs, "ack": ack},
         });
         fs::write(dir.join("settings.json"), settings.to_string()).unwrap();
         let child = spawn_daemon(&tg, &dir, "fam", env);

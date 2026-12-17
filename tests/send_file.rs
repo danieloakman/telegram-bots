@@ -30,9 +30,15 @@ fn png_goes_as_photo_with_caption() {
 
 #[test]
 fn pdf_and_forced_document_go_as_documents() {
-    let b = Bridge::start();
-    b.tg.say(GROUP_CHAT, ALLOWED, &format!("@{BOT_USERNAME} hi"));
-    b.wait_handoffs(1);
+    // A group is a send-file target once it is linked in orca-chats.json.
+    // Seeding that file is the same state a handoff would persist.
+    let b = Bridge::start_seeded(true, |state| {
+        fs::write(
+            state.join("orca-chats.json"),
+            format!(r#"{{"{GROUP_CHAT}":"c-group"}}"#),
+        )
+        .unwrap();
+    });
     let pdf = put(&b, "r.pdf", b"%PDF");
     let png = put(&b, "p.png", b"PNG");
     b.cli(&["send-file", "--chat-id", "-100", &pdf]);
@@ -109,6 +115,8 @@ fn send_dirs_extend_the_allowed_roots() {
 #[test]
 fn guest_chats_are_rejected() {
     let b = Bridge::start();
+    // Guest-chat membership is in-memory only (a normal message clears it; nothing
+    // is written to the state dir), so a real guest update is what marks the chat.
     b.tg.guest(555, ALLOWED, &format!("@{BOT_USERNAME} hi"), "q1");
     b.wait_handoffs(1);
     let path = put(&b, "a.pdf", b"x");

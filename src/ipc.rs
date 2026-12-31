@@ -342,7 +342,13 @@ fn handle_client(stream: UnixStream, app: &Arc<App>, state: &Arc<Shared>) -> Res
                 }
             } else if app.orca_enabled() && !choices.is_empty() && guest_query_id.is_none() {
                 // Non-blocking: the press reaches the Orca bot as a new message.
-                match app.post_choices(state, chat_id, &text, &choices) {
+                match app.post_choices(
+                    state,
+                    chat_id,
+                    &text,
+                    &choices,
+                    Duration::from_secs(timeout_sec),
+                ) {
                     Ok(message_id) => Response::ok_notify(Some(message_id)),
                     Err(err) => Response::err(err),
                 }

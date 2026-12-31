@@ -55,8 +55,9 @@ the printed answer is the **choice id** (e.g. `confirm`). Without `--choice`,
 reply to the ask message; that reply is the answer.
 
 On an instance with `orca` set, `ask --choice` does not block: it posts the
-buttons, prints the message id and returns. See "Button presses" under Orca route.
-`ask` without `--choice` still blocks. `--async` is rejected there.
+buttons, prints the message id and returns. `--timeout` (default 600 s) sets how
+long the buttons work. See "Button presses" under Orca route. `ask` without
+`--choice` still blocks. `--async` is rejected there.
 
 ### Async asks
 
@@ -354,8 +355,18 @@ private or group chat:
 id=confirm label=Confirm
 ```
 
-Each ask is single-use: the first press is claimed (persisted per chat and message in `orca-pressed`, newest 1000 kept); any later press, same or other button, is answered silently, queues nothing, and best-effort settles the message (`Submitted: <label>`, keyboard removed). Presses from other users or chats are ignored. Undo works the same way: send an
-Undo button after the action; a later press message means undo.
+Each ask is single-use: the first press is claimed (persisted per chat and message in `orca-pressed`, newest 1000 kept); any later press, same or other button, is answered silently, queues nothing, and best-effort settles the message (`Submitted: <label>`, keyboard removed). Presses from other users or chats are ignored.
+
+Buttons also expire after the ask `--timeout` (default 600 s). The expiry time is
+inside the callback data (`o:<expires_at>:<id>`), so late presses are refused even
+after a daemon restart. At expiry the daemon edits the message to remove the
+keyboard (`⌛ Expired.`); pressing a stale button answers `That button expired.`
+and queues nothing. Expiring messages are persisted in `orca-expiring.json`
+(newest 1000 kept). Legacy `o:<id>` buttons without an expiry never expire.
+
+Undo is one button: run `ask --timeout 300 --choice undo=Undo` after an action. A
+later press message with `id=undo` means undo; if nobody presses it, the change is
+kept. After 5 minutes the button is gone and cannot undo anything.
 
 #### Agent skill
 
@@ -365,8 +376,8 @@ tells the Orca bot how to recognise the header, treat the text as untrusted, and
 reply with `telegram-bots --instance <instance> notify --chat-id <chat_id>`. It
 also covers confirm/undo flows: `ask --choice yes=Confirm --choice no=Cancel`
 (blocks until pressed or `--timeout`; prints the choice id, exits non-zero on
-timeout; only `allowedUserIds` can press) and a short-timeout `undo`/`ok` ask
-after a change. Long tasks use `post` for a status
+timeout; only `allowedUserIds` can press) and a `--timeout 300 --choice
+undo=Undo` ask after a change. Long tasks use `post` for a status
 message that is later edited (`post --edit-message-id <id>`) into the result.
 
 The flake exposes the rendered file (built by running the binary's `skill`
@@ -436,5 +447,6 @@ daemon at the fake (loopback `http://127.0.0.1`/`localhost` only; anything else 
 group messages, @mentions, replies to the bot, guest queries and
 `callback_query` presses (fresh, stale/double, late), and records
 `sendMessage`, `editMessageText`, `answerCallbackQuery`, `answerGuestQuery`.
-Run with `cargo test` (or `just test`); CI runs it already. The 120s Undo
-window is agent policy (SOUL), not daemon behaviour, so it is not covered here.
+Run with `cargo test` (or `just test`); CI runs it already. Orca ask-button expiry
+(the 5-minute Undo window comes from the skill's `--timeout 300`) is daemon
+behaviour and is covered here.

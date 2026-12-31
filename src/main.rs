@@ -58,6 +58,8 @@ enum Command {
         #[arg(long, default_value = "agent")]
         role: String,
         /// Seconds until the ask expires (default 600; use a large value with --async).
+        /// On an Orca instance with --choice, how long the buttons work before the message
+        /// loses them and late presses are ignored.
         #[arg(long, default_value_t = 600)]
         timeout: u64,
         /// Send the question, print the ask id and return. Fetch the result with `answer <id>`.

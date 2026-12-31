@@ -204,6 +204,109 @@ fn ask_with_choices_does_not_block_on_orca() {
 }
 
 #[test]
+fn ask_choice_press_before_expiry_is_handed_off() {
+    let b = Bridge::start();
+    let out = b.cli(&[
+        "ask",
+        "--choice",
+        "undo=Undo",
+        "--timeout",
+        "300",
+        "Logged.",
+    ]);
+    let id: i64 = out.trim().parse().expect("message id");
+    let msg = b.tg.bot_message(DM_CHAT, id);
+    let buttons = msg["reply_markup"]["inline_keyboard"][0]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(buttons.len(), 1, "only Undo: {msg}");
+    assert_eq!(buttons[0]["text"], "Undo");
+    let data = buttons[0]["callback_data"].as_str().unwrap().to_string();
+    assert!(data.starts_with("o:"), "expiry in callback data: {data}");
+    b.tg.press(DM_CHAT, id, ALLOWED, &data);
+    let h = b.wait_handoffs(1);
+    assert!(h[0].contains("action=button-pressed"), "{h:?}");
+    assert!(h[0].contains("id=undo label=Undo"), "{h:?}");
+    let edits = b.tg.wait_calls("editMessageText", 1);
+    assert_eq!(text(&edits[0]), "Chose: Undo");
+}
+
+#[test]
+fn ask_choice_expires_and_late_press_does_nothing() {
+    let b = Bridge::start();
+    let out = b.cli(&["ask", "--choice", "undo=Undo", "--timeout", "1", "Logged."]);
+    let id: i64 = out.trim().parse().expect("message id");
+    let msg = b.tg.bot_message(DM_CHAT, id);
+    let data = msg["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // At expiry the daemon edits the message and removes the keyboard.
+    let edits = poll(|| {
+        let edits = b.tg.calls("editMessageText");
+        edits
+            .iter()
+            .any(|e| text(e).contains("Expired."))
+            .then_some(edits)
+    })
+    .expect("expired edit");
+    assert!(text(edits.last().unwrap()).contains("⌛ Expired."));
+    assert_eq!(
+        edits.last().unwrap()["reply_markup"]["inline_keyboard"],
+        serde_json::json!([])
+    );
+    let after = b.tg.bot_message(DM_CHAT, id);
+    assert!(after["text"].as_str().unwrap().contains("Expired."));
+    assert_eq!(
+        after["reply_markup"]["inline_keyboard"],
+        serde_json::json!([])
+    );
+    // A stale client still showing the button gets a refusal and no handoff.
+    b.tg.press_with(msg, ALLOWED, &data);
+    let answers = b.tg.wait_calls("answerCallbackQuery", 1);
+    assert!(
+        answers[0].get("text").is_none_or(Value::is_null),
+        "expired press answered: {answers:?}"
+    );
+    assert!(
+        b.settled_handoffs(Via::Dm).is_empty(),
+        "expired press handed off"
+    );
+}
+
+#[test]
+fn ask_choice_expiry_survives_restart() {
+    let mut b = Bridge::start();
+    let out = b.cli(&["ask", "--choice", "undo=Undo", "--timeout", "1", "Logged."]);
+    let id: i64 = out.trim().parse().expect("message id");
+    let msg = b.tg.bot_message(DM_CHAT, id);
+    let data = msg["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    b.restart();
+    // The expiry record survived: the restarted daemon still removes the keyboard.
+    assert!(poll(|| {
+        let after = b.tg.bot_message(DM_CHAT, id);
+        (after["text"].as_str().unwrap_or("").contains("Expired.")
+            && after["reply_markup"]["inline_keyboard"] == serde_json::json!([]))
+        .then_some(())
+    })
+    .is_some());
+    b.tg.press_with(msg, ALLOWED, &data);
+    let answers = b.tg.wait_calls("answerCallbackQuery", 1);
+    assert!(
+        answers[0].get("text").is_none_or(Value::is_null),
+        "expired press answered: {answers:?}"
+    );
+    assert!(
+        b.settled_handoffs(Via::Dm).is_empty(),
+        "expired press handed off"
+    );
+}
+
+#[test]
 fn stranger_group_button_press_is_refused() {
     let b = Bridge::start();
     let out = b.cli(&[

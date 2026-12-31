@@ -107,6 +107,8 @@ pub struct Shared {
     orca_last_update: Mutex<Option<i64>>,
     /// Button messages (chat_id, message_id) whose single press was claimed; oldest first.
     orca_pressed: Mutex<Vec<(i64, i32)>>,
+    /// Orca choice-button messages that must lose their keyboard at `expires_at`.
+    orca_expiring: Mutex<Vec<OrcaExpiry>>,
     /// All known asks (pending and recently settled), mirrored in `asks/<id>.json`.
     asks: Mutex<HashMap<String, AskRecord>>,
     /// Notified whenever an ask settles.
@@ -119,9 +121,33 @@ pub struct Shared {
     guest_chats: Mutex<HashSet<i64>>,
 }
 
+/// An Orca choice-button message whose keyboard must be removed at `expires_at`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OrcaExpiry {
+    pub chat_id: i64,
+    pub message_id: i32,
+    pub expires_at: u64,
+    pub text: String,
+}
+
 /// Write via a temp file in the same dir, fsync, then rename, so readers never see a torn file.
 const MAX_PRESSED: usize = 1000;
 const MAX_GUEST_QUERIES: usize = 1000;
+const MAX_EXPIRING: usize = 1000;
+
+fn load_orca_expiring(dir: &Path) -> Vec<OrcaExpiry> {
+    let path = dir.join("orca-expiring.json");
+    let Ok(text) = fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    match serde_json::from_str(&text) {
+        Ok(list) => list,
+        Err(err) => {
+            log::warn!("ignoring bad orca-expiring.json: {err}");
+            Vec::new()
+        }
+    }
+}
 
 fn load_guest_queries(dir: &Path) -> Vec<String> {
     fs::read_to_string(dir.join("guest-answered"))
@@ -288,6 +314,7 @@ impl Shared {
                 .unwrap_or(0),
             orca_last_update: Mutex::new(orca_last_update),
             orca_pressed: Mutex::new(load_pressed(dir)),
+            orca_expiring: Mutex::new(load_orca_expiring(dir)),
             asks: Mutex::new(load_asks(dir)),
             asks_cv: Condvar::new(),
             wakes: Mutex::new(HashMap::new()),
@@ -363,6 +390,40 @@ impl Shared {
             .map_err(|err| format!("writing orca-pressed: {err}"))?;
         *pressed = next;
         Ok(true)
+    }
+
+    /// Remember an Orca choice-button message whose keyboard must be removed at expiry.
+    /// Bounded to the newest `MAX_EXPIRING` records.
+    pub fn add_orca_expiry(&self, rec: OrcaExpiry) -> Result<(), String> {
+        let mut list = self.orca_expiring.lock().expect("orca_expiring lock");
+        let mut next = list.clone();
+        next.push(rec);
+        if next.len() > MAX_EXPIRING {
+            next.drain(..next.len() - MAX_EXPIRING);
+        }
+        self.save_orca_expiring(&next)?;
+        *list = next;
+        Ok(())
+    }
+
+    /// Remove and return every remembered button message due at `now`.
+    pub fn take_due_orca_expiring(&self, now: u64) -> Vec<OrcaExpiry> {
+        let mut list = self.orca_expiring.lock().expect("orca_expiring lock");
+        if !list.iter().any(|r| now >= r.expires_at) {
+            return Vec::new();
+        }
+        let (due, keep): (Vec<_>, Vec<_>) = list.iter().cloned().partition(|r| now >= r.expires_at);
+        if let Err(err) = self.save_orca_expiring(&keep) {
+            log::error!("saving orca-expiring.json: {err}");
+        }
+        *list = keep;
+        due
+    }
+
+    fn save_orca_expiring(&self, list: &[OrcaExpiry]) -> Result<(), String> {
+        let json = serde_json::to_string(list).map_err(|err| err.to_string())?;
+        write_atomic(&self.dir.join("orca-expiring.json"), json.as_bytes())
+            .map_err(|err| format!("writing orca-expiring.json: {err}"))
     }
 
     /// True when a persisted `update_id` high-water mark is loaded, so duplicates are detectable.

@@ -101,7 +101,7 @@ Send buttons with `ask --choice` (repeatable, `id=Label`). It returns immediatel
 id=yes label=Confirm
 ```
 
-Act on the `id`. The original message is edited to show the choice and its buttons are removed. Only allowed users can press.
+Act on the `id`. The original message is edited to show the choice and its buttons are removed. Only allowed users can press. Buttons stop working after `--timeout` seconds (default 600): the message then loses its buttons and a late press does nothing.
 
 Before a risky change, ask and then stop:
 
@@ -111,13 +111,13 @@ telegram-bots --instance <instance> ask --chat-id <chat_id> --choice yes=Confirm
 
 Make no change yet. Proceed only when a press message with `id=yes` arrives. On `id=no`, do not proceed; say so with `notify`.
 
-After a change succeeds, offer undo as a button sent after the action:
+After a change succeeds, offer undo as a single button sent after the action:
 
 ```sh
-telegram-bots --instance <instance> ask --chat-id <chat_id> --choice undo=Undo --choice ok=Keep "<what was done>"
+telegram-bots --instance <instance> ask --chat-id <chat_id> --choice undo=Undo --timeout 300 "<what was done>"
 ```
 
-End your turn. If a later press message has `id=undo`, revert the change. On `id=ok`, or if none arrives, leave it.
+End your turn. If a later press message has `id=undo`, revert the change. If no press arrives, leave it: the change is kept by default. The Undo button expires after 5 minutes (`--timeout 300`); after that the message loses its buttons and a late press does nothing.
 
 Use plain `notify` for results and anything that needs no decision.
 

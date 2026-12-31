@@ -339,17 +339,25 @@ fn clip_chars(text: &str, max: usize) -> String {
 /// Prefix of callback data on buttons whose presses go to the Orca bot.
 const ORCA_PREFIX: &str = "o:";
 
-/// Longest choice id that fits Telegram's 64-byte callback data with the Orca prefix.
-pub const ORCA_ID_MAX: usize = 64 - ORCA_PREFIX.len();
+/// Longest choice id that fits Telegram's 64-byte callback data with the Orca prefix
+/// and a 10-digit unix expiry: `o:` + 10 digits + `:`.
+pub const ORCA_ID_MAX: usize = 64 - ORCA_PREFIX.len() - 11;
+
+/// Callback data for one Orca choice button: `o:<expires_at>:<choice_id>`.
+fn orca_callback_data(choice_id: &str, expires_at: u64) -> String {
+    format!("{ORCA_PREFIX}{expires_at}:{choice_id}")
+}
 
 /// One row of stateless buttons whose presses are handed to the Orca bot.
-pub fn orca_keyboard(choices: &[AskChoice]) -> InlineKeyboardMarkup {
+/// `expires_at` (unix seconds) is embedded in the callback data so late presses
+/// are refused even after a daemon restart.
+pub fn orca_keyboard(choices: &[AskChoice], expires_at: u64) -> InlineKeyboardMarkup {
     let row = choices
         .iter()
         .map(|choice| {
             InlineKeyboardButton::builder()
                 .text(choice.label.clone())
-                .callback_data(format!("{ORCA_PREFIX}{}", choice.id))
+                .callback_data(orca_callback_data(&choice.id, expires_at))
                 .build()
         })
         .collect();
@@ -358,9 +366,19 @@ pub fn orca_keyboard(choices: &[AskChoice]) -> InlineKeyboardMarkup {
         .build()
 }
 
-/// Choice id from `o:{choice_id}` callback payloads.
-pub fn parse_orca_callback(data: &str) -> Option<&str> {
-    data.strip_prefix(ORCA_PREFIX).filter(|id| !id.is_empty())
+/// Choice id and optional expiry from `o:[<expires_at>:]<choice_id>` callback payloads.
+/// Legacy payloads without the expiry never expire.
+pub fn parse_orca_callback(data: &str) -> Option<(&str, Option<u64>)> {
+    let rest = data.strip_prefix(ORCA_PREFIX)?;
+    if let Some((expires, id)) = rest.split_once(':') {
+        if let Ok(expires) = expires.parse::<u64>() {
+            if !id.is_empty() {
+                return Some((id, Some(expires)));
+            }
+            return None;
+        }
+    }
+    (!rest.is_empty()).then_some((rest, None))
 }
 
 /// Label of the button carrying `data` on the message the press came from.
@@ -438,14 +456,25 @@ mod tests {
             id: "yes".into(),
             label: "Confirm".into(),
         }];
-        let markup = orca_keyboard(&choices);
+        let markup = orca_keyboard(&choices, 1_700_000_000);
         let data = markup.inline_keyboard[0][0].callback_data.clone().unwrap();
-        assert_eq!(data, "o:yes");
-        assert_eq!(parse_orca_callback(&data), Some("yes"));
+        assert_eq!(data, "o:1700000000:yes");
+        assert_eq!(
+            parse_orca_callback(&data),
+            Some(("yes", Some(1_700_000_000)))
+        );
         assert_eq!(button_label(&markup, &data).as_deref(), Some("Confirm"));
-        assert_eq!(button_label(&markup, "o:no"), None);
+        assert_eq!(button_label(&markup, "o:1700000000:no"), None);
+        // Legacy payloads without expiry still parse.
+        assert_eq!(parse_orca_callback("o:yes"), Some(("yes", None)));
         assert_eq!(parse_orca_callback("o:"), None);
+        assert_eq!(parse_orca_callback("o:123:"), None);
+        assert_eq!(parse_orca_callback("o:nope:yes"), Some(("nope:yes", None)));
         assert_eq!(parse_orca_callback("a:x:y"), None);
+        // A max-length id with a 10-digit expiry fits in 64 bytes.
+        let id = "x".repeat(ORCA_ID_MAX);
+        let long = orca_callback_data(&id, 9_999_999_999);
+        assert_eq!(long.len(), 64);
     }
 
     #[test]

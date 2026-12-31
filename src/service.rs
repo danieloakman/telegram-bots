@@ -19,7 +19,7 @@ use crate::ipc::{AskChoice, Button};
 use crate::orca::{self, Notice, Orca};
 use crate::proc::{self, ProcOutput};
 use crate::settings::{OrcaAck, RunnableCommand, Settings};
-use crate::state::{unix_now, AskRecord, AskStatus, Shared};
+use crate::state::{unix_now, AskRecord, AskStatus, OrcaExpiry, Shared};
 use crate::telegram::{self, EditTarget, FetchError, Telegram};
 
 pub struct App {
@@ -211,8 +211,12 @@ impl App {
         let sweep_state = Arc::clone(&state);
         thread::spawn(move || {
             loop {
-                for ask in sweep_state.expire_due(unix_now()) {
+                let now = unix_now();
+                for ask in sweep_state.expire_due(now) {
                     app.after_settle(&sweep_state, &ask);
+                }
+                for rec in sweep_state.take_due_orca_expiring(now) {
+                    app.expire_orca_button(&sweep_state, &rec);
                 }
                 // Retries failed wakes and finishes ones a restart interrupted.
                 for ask in sweep_state.unwoken_asks() {
@@ -1044,9 +1048,9 @@ impl App {
             "callback update_id={update_id} user_id={} data={data:?}",
             callback.from.id
         );
-        if let Some(choice_id) = telegram::parse_orca_callback(&data) {
+        if let Some((choice_id, expires_at)) = telegram::parse_orca_callback(&data) {
             log::info!("callback route=orca id={choice_id}");
-            self.route_orca_press(&callback, choice_id, &data, update_id, state);
+            self.route_orca_press(&callback, choice_id, expires_at, &data, update_id, state);
             return Ok(());
         }
         let Some((ask_id, choice_id)) = telegram::parse_choice_callback(&data) else {
@@ -1054,7 +1058,7 @@ impl App {
             // Raw `post --button` data: Orca instances hand it to the bot like an `o:` press.
             if self.orca.is_some() && !data.is_empty() {
                 log::info!("callback route=orca-raw id={data}");
-                self.route_orca_press(&callback, &data, &data, update_id, state);
+                self.route_orca_press(&callback, &data, None, &data, update_id, state);
                 return Ok(());
             }
             log::info!(
@@ -1115,6 +1119,7 @@ impl App {
         self: &Arc<Self>,
         callback: &CallbackQuery,
         choice_id: &str,
+        expires_at: Option<u64>,
         data: &str,
         update_id: i64,
         state: &Arc<Shared>,
@@ -1157,6 +1162,33 @@ impl App {
             let _ = self.telegram.answer_callback(&callback.id, None);
             return;
         };
+        // Expired button: never hand it to the bot. Remove the keyboard once.
+        if expires_at.is_some_and(|at| unix_now() >= at) {
+            log::info!("orca: press ignored, button expired chat_id={chat_id} data={data:?}");
+            match state.claim_orca_press(chat_id, message.message_id) {
+                Ok(true) => {
+                    let _ = self
+                        .telegram
+                        .answer_callback(&callback.id, Some("That button expired."));
+                    let target = EditTarget::Chat {
+                        chat_id,
+                        message_id: message.message_id,
+                    };
+                    let text = expired_button_text(message.text.as_deref());
+                    let _ = self
+                        .telegram
+                        .edit(&target, &text, Some(telegram::empty_keyboard()));
+                }
+                Ok(false) => {
+                    let _ = self.telegram.answer_callback(&callback.id, None);
+                }
+                Err(err) => {
+                    log::error!("orca: {err}");
+                    let _ = self.telegram.answer_callback(&callback.id, None);
+                }
+            }
+            return;
+        }
         // Single use per ask: claim the update, then the message, before settling or queueing.
         if !self.claim_orca(chat_id, update_id, state) {
             log::info!("orca: press ignored, duplicate update_id={update_id}");
@@ -1213,6 +1245,28 @@ impl App {
             Vec::new(),
             state,
         );
+    }
+
+    /// Remove the keyboard of an Orca choice message whose buttons have expired.
+    /// Skips messages already settled by a press.
+    fn expire_orca_button(&self, state: &Shared, rec: &OrcaExpiry) {
+        match state.claim_orca_press(rec.chat_id, rec.message_id) {
+            Ok(true) => {
+                let target = EditTarget::Chat {
+                    chat_id: rec.chat_id,
+                    message_id: rec.message_id,
+                };
+                let text = format!("{}\n\n⌛ Expired.", rec.text);
+                if let Err(err) =
+                    self.telegram
+                        .edit(&target, &text, Some(telegram::empty_keyboard()))
+                {
+                    log::warn!("failed to expire button message: {err}");
+                }
+            }
+            Ok(false) => {}
+            Err(err) => log::error!("orca: {err}"),
+        }
     }
 
     /// Hand a non-ask button press to `callbackCommand` (off the poll thread).
@@ -1502,6 +1556,7 @@ impl App {
         chat_id: Option<i64>,
         text: &str,
         choices: &[AskChoice],
+        timeout: Duration,
     ) -> Result<i32, String> {
         if let Some(bad) = choices.iter().find(|c| c.id.len() > telegram::ORCA_ID_MAX) {
             return Err(format!("choice id {:?} too long", bad.id));
@@ -1511,8 +1566,22 @@ impl App {
             None => self.primary_chat()?,
         };
         reject_guest_chat(state, chat_id)?;
-        self.telegram
-            .send(chat_id, text, Some(telegram::orca_keyboard(choices)))
+        let expires_at = unix_now().saturating_add(timeout.as_secs());
+        let message_id = self.telegram.send(
+            chat_id,
+            text,
+            Some(telegram::orca_keyboard(choices, expires_at)),
+        )?;
+        // Best effort: the expiry in the callback data already refuses late presses.
+        if let Err(err) = state.add_orca_expiry(OrcaExpiry {
+            chat_id,
+            message_id,
+            expires_at,
+            text: text.to_string(),
+        }) {
+            log::warn!("saving orca button expiry: {err}");
+        }
+        Ok(message_id)
     }
 
     /// Settle a pending ask, replace its message (dropping the buttons) with `note`, and
@@ -1778,6 +1847,13 @@ fn looks_like_crash_dump(text: &str) -> bool {
         || lower.contains("failuremessage object")
         || lower.contains("trace/breakpoint trap")
         || text.lines().count() > 12
+}
+
+fn expired_button_text(original: Option<&str>) -> String {
+    match original.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(text) => format!("{text}\n\n⌛ Expired."),
+        None => "⌛ Expired.".into(),
+    }
 }
 
 fn settle_choice_text(choice_id: &str, label: Option<&str>) -> String {
